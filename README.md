@@ -296,6 +296,11 @@ sequential, parallel, and routed pipelines.
 
 ### Algorithm-supplied context
 
+The independent [experience retrieval plugin](plugins/agentscope-experience/README.md)
+provides a deterministic keyword/Top-K baseline and an offline request-inspection
+example: `cargo run -p agentscope-experience --example recall`. It is not a paper
+reproduction or evidence of improved agent performance.
+
 Implement `ContextAugmenter` and register it with `with_context_augmenter` (or
 `with_shared_context_augmenter`) to retrieve experience or other reference text
 before each actual model step. Providers receive read-only selected messages,

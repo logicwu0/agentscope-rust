@@ -252,6 +252,10 @@ cargo run -p agentscope-chat -- --user alice --session deepseek
 
 ### 算法上下文扩展
 
+独立的[经验检索插件](plugins/agentscope-experience/README.md)提供关键词/Top-K 基线。
+运行 `cargo run -p agentscope-experience --example recall` 可离线查看实际注入的请求。
+这不是论文复现，也不代表已经验证了 Agent 效果提升。
+
 实现 `ContextAugmenter`，通过 `with_context_augmenter` 或
 `with_shared_context_augmenter` 注册，可在每次实际模型调用前检索经验等参考文本。
 离线示例：`cargo run --example context_augmentation`，不需要 API Key。

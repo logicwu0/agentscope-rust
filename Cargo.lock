@@ -16,6 +16,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentscope-experience"
+version = "0.1.0"
+dependencies = [
+ "agentscope-rust",
+ "tokio",
+]
+
+[[package]]
 name = "agentscope-idempotency-sqlite"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,21 @@
+[package]
+name = "agentscope-experience"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Offline keyword experience retrieval baseline for AgentScope Rust"
+publish = false
+
+[dependencies]
+agentscope-rust = { path = "../.." }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
