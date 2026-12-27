@@ -66,7 +66,7 @@ pub use message::{
 
 pub use tool::TOOL_IDEMPOTENCY_KEY;
 pub use tool::{
-    IdempotencyClaim, IdempotencyRequest, IdempotencyStore, IdempotentTool, MockTool,
+    AgentTool, IdempotencyClaim, IdempotencyRequest, IdempotencyStore, IdempotentTool, MockTool,
     PersistentIdempotentTool, Tool, ToolContext, ToolError, ToolExecutionMode, ToolExecutor,
     ToolFuture, ToolInvocation, ToolRegistry, ToolResult,
 };

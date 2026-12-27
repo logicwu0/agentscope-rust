@@ -105,6 +105,7 @@ configuration file:
 cargo run --example hooks
 cargo run --example middleware
 cargo run --example tool_middleware
+cargo run --example agent_as_tool
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -368,6 +369,34 @@ denied and a public roster reduced to a count.
 
 Reattach policies on restore. Keep them cancellation-safe and allow for
 overlapping calls in concurrent mode. Do not include secrets in rejection messages.
+
+### Agent as Tool
+
+Register any `Agent` as an ordinary tool. The parent model chooses when to call
+the worker and uses its answer to continue its own reply. Run the offline
+[editor and reviewer example](examples/agent_as_tool.rs) with
+`cargo run --example agent_as_tool`.
+
+```rust
+let mut registry = ToolRegistry::new();
+registry.register(AgentTool::new("review_draft", "Review a draft for clarity", reviewer)?)?;
+let editor = ReActAgent::new("editor", model, ToolExecutor::new(registry))?;
+```
+
+- The only input is a non-blank string, e.g. `{"task":"Review this draft: ..."}`.
+  The worker receives it as a user message, without automatic forwarding of
+  parent history, tool metadata or idempotency keys. Final assistant text and
+  complete JSON are joined with newlines. Thinking, nested tool results and
+  binary blocks are omitted. Empty or unfinished answers fail.
+- Parent tool middleware and approvals still apply. A streaming parent emits
+  normal tool events and waits for one worker reply, not nested token deltas.
+  Worker approval requires separate handling (`agent_confirmation_required`);
+  uncertain execution remains in doubt. No automatic approval or retry occurs.
+- Use `AgentTool::from_shared` for an `Arc<dyn Agent>`. Keep stateful workers
+  separate per session and avoid delegation cycles. One adapter and its clones
+  accept one active call at a time (`agent_busy` otherwise). Dropping the call
+  stops polling the worker but cannot undo effects. Use an idempotency wrapper
+  for keyed retries; the adapter itself does not deduplicate.
 
 ### Model-input context policies
 
@@ -1097,6 +1126,7 @@ after they have been exercised by working examples.
 - [ ] Generate JSON Schema from Rust types
 - [ ] Support tool groups and dynamic tool selection
 - [x] Add tool execution middleware
+- [x] Expose an agent as a callable tool with `AgentTool`
 - [ ] Add a procedural macro for ergonomic Rust tool definitions
 
 ### Milestone 4 — Memory and Agents

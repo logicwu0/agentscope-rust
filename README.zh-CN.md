@@ -88,6 +88,7 @@ let response = model
 cargo run --example hooks
 cargo run --example middleware
 cargo run --example tool_middleware
+cargo run --example agent_as_tool
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -311,6 +312,30 @@ cargo run -p agentscope-chat -- --user alice --session deepseek
 
 恢复状态时需重新配置中间件。实现应支持取消，并考虑并发模式下多个调用同时执行。
 拒绝信息会进入模型上下文，请勿包含敏感数据。
+
+### Agent as Tool：把 Agent 注册为工具
+
+任何实现 `Agent` 的实例都可以作为工具注册。主模型决定何时委派任务，收到子 Agent 的
+结果后再组织最终回复。运行 `cargo run --example agent_as_tool` 可离线体验
+[编辑与审稿示例](examples/agent_as_tool.rs)。
+
+```rust
+let mut registry = ToolRegistry::new();
+registry.register(AgentTool::new("review_draft", "检查文稿是否清晰", reviewer)?)?;
+let editor = ReActAgent::new("editor", model, ToolExecutor::new(registry))?;
+```
+
+- 只接受一个非空白字符串，例如 `{"task":"请检查这段文稿：……"}`。子 Agent 收到一条
+  用户消息，不会自动继承父会话、工具元数据或幂等键。最终回复中的文本和完整 JSON
+  按顺序用换行拼接，省略思考、内部工具结果和二进制块。空回复或未完成的回复会报错。
+- 主 Agent 的工具中间件和审批仍然生效。流式调用产生常规工具事件，等待子 Agent 的
+  一次完整回复，不转发其逐 Token 增量。子 Agent 需要审批时返回
+  `agent_confirmation_required`，由应用单独处理；不确定执行保留原有不确定状态。
+  适配器不会自动批准或重试。
+- 共享实例可用 `AgentTool::from_shared` 接收 `Arc<dyn Agent>`。有记忆的子 Agent
+  应按会话隔离，避免循环委派。同一适配器及其克隆一次只接受一个任务，忙时返回
+  `agent_busy`。丢弃调用会停止轮询子任务，但不会撤销副作用。需要按幂等键去重时，
+  请额外使用幂等工具包装器，适配器本身不去重。
 
 ### 模型输入上下文策略
 
@@ -887,6 +912,7 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 - [ ] 从 Rust 类型生成 JSON Schema
 - [ ] 支持工具分组和动态工具选择
 - [x] 添加工具执行中间件
+- [x] 使用 `AgentTool` 将 Agent 注册为工具
 - [ ] 提供便于定义 Rust 工具的过程宏
 
 ### 里程碑 4——记忆与 Agent
