@@ -544,6 +544,22 @@ HTTP/OAuth、动态刷新、资源/提示词和多模态映射留在 TODO；不�
 需 `/usr/bin/python3`，无需第三方 Python 包）：
 `cargo run -p agentscope-mcp --example stdio`。
 
+### 如何选择多 Agent 协作模式
+
+先看由谁决定哪些 Agent 参与。表中链接均指向可离线运行的示例。
+
+| 你想做什么 | 选择 | 得到什么 |
+| --- | --- | --- |
+| 固定由作者起草，再交给审稿人 | [SequentialPipeline](examples/sequential_pipeline.rs) | 最后一次回复和各阶段的输出 |
+| 让多名审稿人独立回答同一个问题 | [ParallelPipeline](examples/parallel_pipeline.rs) | 按配置顺序排列的独立结果 |
+| 由应用指定一个 Agent 处理请求 | [RoutedPipeline](examples/routed_pipeline.rs) | 所选 Agent 的原始回复 |
+| 由模型从允许的名单中选择一名专家 | [ModelRouter](examples/model_routed_pipeline.rs) | 成功时返回所选路由和专家的回复 |
+| 让主 Agent 在推理过程中按需咨询专家 | [AgentTool](examples/agent_as_tool.rs) | 主 Agent 下一步可用的工具结果 |
+| 让 Leader 拆分任务、分派给不同成员并汇总 | [LeaderWorkerPipeline](examples/leader_worker.rs) | 分工计划、成员结果和综合答复 |
+
+想比较多个独立答案，运行 `cargo run --example parallel_pipeline`；想看 Leader
+如何分派不同任务并写出一份最终答复，运行 `cargo run --example leader_worker`。
+
 ### 最小顺序多 Agent Pipeline
 
 `SequentialPipeline` 按固定顺序调用 `Arc<dyn Agent>`，例如“起草 → 审核”：

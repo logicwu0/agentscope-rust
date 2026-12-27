@@ -656,6 +656,23 @@ This is a tools subset, not a full conformance claim. See the
 [plugin README](plugins/agentscope-mcp/README.md). Offline demo on macOS/Linux with
 `/usr/bin/python3`, no Python packages: `cargo run -p agentscope-mcp --example stdio`.
 
+### Choosing a multi-agent pattern
+
+Start with who decides which agents run. Each link opens an offline example.
+
+| What you need | Pattern | What you get |
+| --- | --- | --- |
+| Pass a draft from writer to reviewer in a fixed order | [SequentialPipeline](examples/sequential_pipeline.rs) | The last reply and each stage's output |
+| Ask several reviewers the same question independently | [ParallelPipeline](examples/parallel_pipeline.rs) | Separate results in configured order |
+| Send a request to one agent chosen by your application | [RoutedPipeline](examples/routed_pipeline.rs) | The selected agent's original reply |
+| Let a model choose one specialist from an allowed list | [ModelRouter](examples/model_routed_pipeline.rs) | The selected route and specialist's reply on success |
+| Let a parent agent consult a specialist during its own reasoning loop | [AgentTool](examples/agent_as_tool.rs) | A tool result the parent can use in its next step |
+| Let a leader split a request into distinct tasks and combine the answers | [LeaderWorkerPipeline](examples/leader_worker.rs) | The plan, worker results and a synthesized answer |
+
+For example, run `cargo run --example parallel_pipeline` to compare independent
+answers, or `cargo run --example leader_worker` to see how a leader assigns
+different tasks and writes a single final answer.
+
 ### Minimal sequential multi-agent pipeline
 
 `SequentialPipeline` calls a fixed list of `Arc<dyn Agent>` in order, e.g. writer
