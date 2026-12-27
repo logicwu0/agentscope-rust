@@ -89,6 +89,7 @@ cargo run --example hooks
 cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
+cargo run --example leader_worker
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -742,7 +743,7 @@ Agent；即使其他 route 正忙，也仍返回未知路由错误。
 
 路由终态事件发出前会释放共享运行锁。丢弃流也释放锁并取消所选任务，但不补发终态、
 回滚副作用或重试；Pipeline 中断不会调用子 Agent 的中断句柄。需要 Agent 完成收尾时，
-应读取到终止事件。模型选择由下方独立的 `ModelRouter` 提供；Leader/Member 任务委派仍在 TODO。
+应读取到终止事件。模型选择由下方独立的 `ModelRouter` 提供。
 流式离线示例：`cargo run --example routed_pipeline_stream`。
 
 ### 非流式路由检查点
@@ -845,8 +846,7 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 ```
 
 该检查点保存已选 route，恢复时不重新分类。`ModelRouter::run` 只返回所选 Agent 的
-`RoutedOutput`，不把分类模型 Token 累加到 Agent 用量。自动选路的检查点 API
-及 Leader/Member 任务委派仍在 TODO。离线示例：
+`RoutedOutput`，不把分类模型 Token 累加到 Agent 用量。自动选路的检查点 API 仍在 TODO。离线示例：
 `cargo run --example model_routed_pipeline`。
 
 `ModelRouter::stream(input).await?` 占用同一个共享锁，准备阶段不调用分类模型或 Agent。
@@ -861,6 +861,34 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 操作。丢弃流停止本地轮询，不补发终态、不回滚或自动重放。需要 Agent 状态完成收尾时，
 应读取到路由终态。这个 API 不创建检查点。离线流式示例：
 `cargo run --example model_routed_pipeline_stream`。
+
+### Leader-Worker 任务委派
+
+`LeaderWorkerPipeline` 调用同一个 Leader 模型两次：先挑选合适的成员并分配独立任务，
+再根据结果生成最终答复。与 `ParallelPipeline` 不同，成员收到的任务可以各不相同。
+运行 `cargo run --example leader_worker` 可体验[离线编辑与审稿示例](examples/leader_worker.rs)。
+
+```rust
+let team = LeaderWorkerPipeline::new(
+    leader_model,
+    vec![(editor, "起草通知".into()), (reviewer, "检查遗漏信息".into())],
+    2, // 最大并发数
+)?;
+let output = team.run(Msg::user("请起草并检查 6 月 12 日的报名通知。")).await?;
+println!("{}", output.message.text_content("").unwrap_or_default());
+```
+
+Leader 模型需要支持结构化输出。成员以 `Arc<dyn Agent>` 传入，名称唯一、描述非空。
+Leader 只接收输入中的可见文本。计划必须至少包含一项任务，每名成员最多分配一次。
+未知成员、空白任务、额外字段或用普通文本返回的 JSON 都会在执行前被拒绝。
+每名成员仅收到分配给自己的任务，角色为用户。任务可能包含原始用户数据，请只注册
+可信成员，使用独立会话并分别设置工具权限。
+
+成功时，`output.plan` 和 `output.branches` 按计划顺序对应。汇总请求包含原始可见输入、
+各项任务及成员的可见文本和完整 JSON 答案。最终消息只记录汇总用量。某个成员失败
+不会取消其他成员，但会跳过汇总。错误中保留已观察到的结果，包括待审批检查点。
+原始分支可能含有私密信息，不要直接公开记录。克隆共享运行锁和中断句柄，取消不能
+撤销已有副作用。当前支持非流式单轮委派，不自动重放，也不创建整个流程的检查点。
 
 ## 路线图 / TODO
 
@@ -960,7 +988,8 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 - [x] 基础非流式模型辅助路由选择与严格本地白名单
 - [x] 模型自动选路流式执行、共享中断与原始事件转发
 - [ ] 自动选路检查点/恢复
-- [ ] Leader/Member 任务委派
+- [x] Leader-Worker 规划、有并发上限的任务委派与汇总
+- [ ] Leader-Worker 流式事件和检查点恢复
 
 ### 存储插件
 

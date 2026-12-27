@@ -1,0 +1,242 @@
+//! One structured plan, bounded worker execution, then one leader synthesis.
+
+mod protocol;
+
+use super::{PipelineConfigError, Stage, parallel::run_branches, stages};
+use crate::{
+    Agent, AgentInterruptHandle, AgentInterruptToken, ChatModel, ChatRequest, ChatResponse,
+    ModelError, Msg, ParallelBranchResult, ParallelFailure, Usage,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt, sync::Arc};
+use tokio::sync::Mutex;
+
+/// One self-contained task for an exact registered agent name.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAssignment {
+    pub worker: String,
+    pub task: String,
+}
+
+/// A validated ordered subset of the registered workers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkerPlan {
+    pub assignments: Vec<WorkerAssignment>,
+    /// Planning call only. Synthesis usage belongs to the final message.
+    pub usage: Option<Usage>,
+}
+
+/// Completed run. Branches retain original replies, possibly including private data.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LeaderWorkerOutput {
+    pub plan: WorkerPlan,
+    /// One-based branch indices refer to plan order, not catalog order.
+    pub branches: Vec<ParallelBranchResult>,
+    /// Visible final answer from the leader, not a concatenation of replies.
+    pub message: Msg,
+}
+
+/// Why the leader-worker run stopped. No failure authorizes replay.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum LeaderWorkerFailure {
+    Busy,
+    Interrupted,
+    EmptyInput,
+    UnsupportedModel,
+    Planning(ModelError),
+    InvalidPlan,
+    WorkerFailures,
+    InvalidWorkerReply(String),
+    Synthesis(ModelError),
+    InvalidSynthesis,
+}
+
+/// Ordered diagnostics, not a resumable checkpoint. Protect provider and agent errors.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LeaderWorkerError {
+    pub cause: LeaderWorkerFailure,
+    pub plan: Option<WorkerPlan>,
+    pub branches: Vec<ParallelBranchResult>,
+}
+
+impl From<LeaderWorkerFailure> for LeaderWorkerError {
+    fn from(cause: LeaderWorkerFailure) -> Self {
+        Self {
+            cause,
+            plan: None,
+            branches: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Display for LeaderWorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use LeaderWorkerFailure as Failure;
+        f.write_str(match &self.cause {
+            Failure::Busy => "leader-worker pipeline is busy",
+            Failure::Interrupted => "leader-worker pipeline interrupted",
+            Failure::EmptyInput => "leader needs nonblank visible input",
+            Failure::UnsupportedModel => "leader requires structured output support",
+            Failure::Planning(_) => "leader planning failed",
+            Failure::InvalidPlan => "leader returned an invalid worker plan",
+            Failure::WorkerFailures => "one or more workers failed",
+            Failure::InvalidWorkerReply(name) => {
+                return write!(f, "worker {name:?} returned no usable answer");
+            }
+            Failure::Synthesis(_) => "leader synthesis failed",
+            Failure::InvalidSynthesis => "leader returned an invalid final answer",
+        })
+    }
+}
+
+impl std::error::Error for LeaderWorkerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.cause {
+            LeaderWorkerFailure::Planning(err) | LeaderWorkerFailure::Synthesis(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// A model chooses one or more workers and synthesizes their visible answers.
+///
+/// Catalog descriptions are trusted configuration, not authorization. Use separate
+/// workers and session keys. Each worker receives only its assigned task, which may
+/// include any visible user text. Its own approval and recovery policies apply.
+/// Clones share an operation lock and interrupt handle. No background tasks,
+/// automatic retries or combined memory are created.
+#[derive(Clone)]
+pub struct LeaderWorkerPipeline {
+    model: Arc<dyn ChatModel>,
+    workers: Arc<BTreeMap<String, Stage>>,
+    catalog: Arc<BTreeMap<String, String>>,
+    max_concurrency: usize,
+    operation: Arc<Mutex<()>>,
+    interrupt: AgentInterruptHandle,
+}
+
+impl LeaderWorkerPipeline {
+    /// Creates a leader with a catalog of (worker, description) pairs.
+    /// # Errors
+    /// Rejects zero concurrency, empty catalogs, duplicate or blank names and blank descriptions.
+    pub fn new<M: ChatModel + 'static>(
+        model: M,
+        workers: Vec<(Arc<dyn Agent>, String)>,
+        max_concurrency: usize,
+    ) -> Result<Self, PipelineConfigError> {
+        Self::from_shared(Arc::new(model), workers, max_concurrency)
+    }
+
+    /// Creates a pipeline sharing the leader model.
+    /// # Errors
+    /// Same validation as [`Self::new`].
+    pub fn from_shared(
+        model: Arc<dyn ChatModel>,
+        workers: Vec<(Arc<dyn Agent>, String)>,
+        max_concurrency: usize,
+    ) -> Result<Self, PipelineConfigError> {
+        if max_concurrency == 0 {
+            return Err(PipelineConfigError::ZeroConcurrency);
+        }
+        let (agents, descriptions): (Vec<_>, Vec<_>) = workers.into_iter().unzip();
+        let mut catalog = BTreeMap::new();
+        let mut workers = BTreeMap::new();
+        for (stage, description) in stages(agents)?.into_iter().zip(descriptions) {
+            if description.trim().is_empty() {
+                return Err(PipelineConfigError::EmptyDescription(stage.name));
+            }
+            catalog.insert(stage.name.clone(), description);
+            workers.insert(stage.name.clone(), stage);
+        }
+        Ok(Self {
+            model,
+            workers: Arc::new(workers),
+            catalog: Arc::new(catalog),
+            max_concurrency,
+            operation: Arc::default(),
+            interrupt: AgentInterruptHandle::new(),
+        })
+    }
+
+    /// Cancels active work without interrupting unrelated uses of individual agents.
+    #[must_use]
+    pub fn interrupt_handle(&self) -> AgentInterruptHandle {
+        self.interrupt.clone()
+    }
+
+    /// Plan once, run the selected workers and synthesize only after all succeed.
+    /// # Errors
+    /// Returns ordered outcomes on worker or synthesis failure. Inspect individual
+    /// agent checkpoints before retrying work that may already have taken effect.
+    pub async fn run(&self, input: Msg) -> Result<LeaderWorkerOutput, LeaderWorkerError> {
+        use LeaderWorkerFailure as Failure;
+        let _guard = self.operation.try_lock().map_err(|_| Failure::Busy)?;
+        let mut interrupt = self.interrupt.token();
+        let text = input
+            .text_content("\n")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(Failure::EmptyInput)?;
+        let request = self.plan_request(&text)?;
+        let response = self
+            .generate(request, &mut interrupt, Failure::Planning)
+            .await?;
+        let plan = self.decode_plan(&response)?;
+        let selected: Vec<_> = plan
+            .assignments
+            .iter()
+            .map(|a| self.workers[&a.worker].clone())
+            .collect();
+        let branches = match run_branches(&selected, self.max_concurrency, interrupt.clone(), |i| {
+            Msg::user(&plan.assignments[i].task)
+        })
+        .await
+        {
+            Ok(output) => output.branches,
+            Err(error) => {
+                let cause = if error.cause == ParallelFailure::Interrupted {
+                    Failure::Interrupted
+                } else {
+                    Failure::WorkerFailures
+                };
+                return Err(LeaderWorkerError {
+                    cause,
+                    plan: Some(plan),
+                    branches: error.branches,
+                });
+            }
+        };
+        match self
+            .synthesize(&text, &plan, &branches, &mut interrupt)
+            .await
+        {
+            Ok(message) => Ok(LeaderWorkerOutput {
+                plan,
+                branches,
+                message,
+            }),
+            Err(cause) => Err(LeaderWorkerError {
+                cause,
+                plan: Some(plan),
+                branches,
+            }),
+        }
+    }
+
+    async fn generate(
+        &self,
+        request: ChatRequest,
+        interrupt: &mut AgentInterruptToken,
+        failure: fn(ModelError) -> LeaderWorkerFailure,
+    ) -> Result<ChatResponse, LeaderWorkerFailure> {
+        tokio::select! {
+            biased;
+            () = interrupt.cancelled() => Err(LeaderWorkerFailure::Interrupted),
+            result = async { self.model.generate(request).await } => result.map_err(failure),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -12,7 +12,8 @@ pub mod pipeline;
 pub mod tool;
 
 pub use pipeline::{
-    InMemoryParallelStore, InMemoryPipelineStore, InMemoryRoutedStore, ModelRouter,
+    InMemoryParallelStore, InMemoryPipelineStore, InMemoryRoutedStore, LeaderWorkerError,
+    LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline, ModelRouter,
     ModelRouterConfigError, PARALLEL_CHECKPOINT_VERSION, PIPELINE_CHECKPOINT_VERSION,
     ParallelBranchCheckpoint, ParallelBranchOutcome, ParallelBranchResult, ParallelCheckpoint,
     ParallelError, ParallelEvent, ParallelEventStream, ParallelFailure, ParallelFuture,
@@ -23,7 +24,8 @@ pub use pipeline::{
     PipelineStreamFuture, ROUTED_CHECKPOINT_VERSION, RouteSelection, RouteSelectionError,
     RouteSelectionFuture, RoutedCheckpoint, RoutedCheckpointStatus, RoutedConfigError, RoutedError,
     RoutedEvent, RoutedEventStream, RoutedFailure, RoutedFuture, RoutedOutput, RoutedPipeline,
-    RoutedRecord, RoutedStore, RoutedStreamFuture, SequentialPipeline,
+    RoutedRecord, RoutedStore, RoutedStreamFuture, SequentialPipeline, WorkerAssignment,
+    WorkerPlan,
 };
 
 pub use agent::{

@@ -1,8 +1,9 @@
-//! Sequential, bounded parallel, and explicit or model-selected routed orchestration.
+//! Sequential, bounded parallel, routed and leader-worker orchestration.
 
 mod checkpoint;
 mod error;
 mod event;
+mod leader_worker;
 mod parallel;
 mod routed;
 mod streaming_checkpoint;
@@ -13,6 +14,10 @@ pub use checkpoint::{
 };
 pub use error::{PipelineConfigError, PipelineError, PipelineFailure};
 pub use event::PipelineEvent;
+pub use leader_worker::{
+    LeaderWorkerError, LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline,
+    WorkerAssignment, WorkerPlan,
+};
 pub use parallel::{
     InMemoryParallelStore, PARALLEL_CHECKPOINT_VERSION, ParallelBranchCheckpoint,
     ParallelBranchOutcome, ParallelBranchResult, ParallelCheckpoint, ParallelError, ParallelEvent,
@@ -71,6 +76,7 @@ pub type PipelineEventStream<'a> = Pin<Box<dyn Stream<Item = PipelineEvent> + Se
 pub type PipelineStreamFuture<'a> =
     Pin<Box<dyn Future<Output = Result<PipelineEventStream<'a>, PipelineError>> + Send + 'a>>;
 
+#[derive(Clone)]
 struct Stage {
     name: String,
     agent: Arc<dyn Agent>,

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::{Agent, AgentError, ContentBlock, Msg, Role, StructuredOutputState, ToolResultOutput};
+use crate::{Agent, AgentError, Msg, ToolResultOutput};
 
 use super::{Tool, ToolContext, ToolDefinition, ToolError, ToolFuture, ToolResult};
 
@@ -105,37 +105,15 @@ impl Tool for AgentTool {
                 .reply(Msg::user(task))
                 .await
                 .map_err(worker_error)?;
-            public_output(&reply)
+            reply
+                .worker_answer()
+                .map(ToolResultOutput::from)
+                .ok_or_else(|| {
+                    ToolError::new("worker did not return a final text or JSON answer")
+                        .with_code("invalid_agent_reply")
+                })
         })
     }
-}
-
-fn public_output(reply: &Msg) -> ToolResult<ToolResultOutput> {
-    let invalid = || {
-        ToolError::new("worker did not return a final text or JSON answer")
-            .with_code("invalid_agent_reply")
-    };
-    if reply.role != Role::Assistant {
-        return Err(invalid());
-    }
-    let mut parts = Vec::new();
-    for block in &reply.content {
-        match block {
-            ContentBlock::Text(text) => parts.push(text.text.as_str()),
-            ContentBlock::StructuredOutput(json)
-                if json.state() == StructuredOutputState::Complete =>
-            {
-                parts.push(json.raw_output());
-            }
-            ContentBlock::ToolCall(_) | ContentBlock::StructuredOutput(_) => return Err(invalid()),
-            ContentBlock::Thinking(_) | ContentBlock::ToolResult(_) | ContentBlock::Data(_) => {}
-        }
-    }
-    let answer = parts.join("\n");
-    if answer.trim().is_empty() {
-        return Err(invalid());
-    }
-    Ok(answer.into())
 }
 
 // Tool errors are model-visible. Never forward provider diagnostics or checkpoints.

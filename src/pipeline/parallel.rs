@@ -187,77 +187,87 @@ impl ParallelPipeline {
                 cause: ParallelFailure::Busy,
                 branches: Vec::new(),
             })?;
-            let mut interrupt = self.interrupt.token();
-            // Mark invocation inside each lazy future, rather than when queued,
-            // so interruption can distinguish dispatched work from untouched work.
-            let started: Vec<_> = self
-                .branches
-                .iter()
-                .map(|_| AtomicBool::new(false))
-                .collect();
-            let mut branches: Vec<_> = self
-                .branches
-                .iter()
-                .enumerate()
-                .map(|(index, stage)| ParallelBranchResult {
-                    branch: index + 1,
-                    agent_name: stage.name.clone(),
-                    outcome: ParallelBranchOutcome::NotStarted,
-                })
-                .collect();
-            let mut active = FuturesUnordered::new();
-            let mut next = 0;
-            let cause = loop {
-                if interrupt.is_interrupted() {
-                    break Some(ParallelFailure::Interrupted);
-                }
-                while next < self.branches.len() && active.len() < self.max_concurrency {
-                    active.push(branch_reply(
-                        next,
-                        &self.branches[next],
-                        input.clone(),
-                        &started[next],
-                        interrupt.clone(),
-                    ));
-                    next += 1;
-                }
-                if active.is_empty() {
-                    break branches
-                        .iter()
-                        .any(|branch| matches!(branch.outcome, ParallelBranchOutcome::Failed(_)))
-                        .then_some(ParallelFailure::AgentFailures);
-                }
-                let item = tokio::select! {
-                    biased;
-                    () = interrupt.cancelled() => break Some(ParallelFailure::Interrupted),
-                    result = active.next() => result,
-                };
-                let Some((index, result)) = item else {
-                    continue;
-                };
-                let Some(result) = result else {
-                    break Some(ParallelFailure::Interrupted);
-                };
-                branches[index].outcome = match result {
-                    Ok(message) => ParallelBranchOutcome::Completed(message),
-                    Err(error) => ParallelBranchOutcome::Failed(Box::new(error)),
-                };
-            };
-            drop(active);
-            if cause == Some(ParallelFailure::Interrupted) {
-                for (branch, started) in branches.iter_mut().zip(&started) {
-                    if matches!(branch.outcome, ParallelBranchOutcome::NotStarted)
-                        && started.load(Ordering::Relaxed)
-                    {
-                        branch.outcome = ParallelBranchOutcome::Interrupted;
-                    }
-                }
-            }
-            match cause {
-                Some(cause) => Err(ParallelError { cause, branches }),
-                None => Ok(ParallelOutput { branches }),
-            }
+            run_branches(
+                &self.branches,
+                self.max_concurrency,
+                self.interrupt.token(),
+                |_| input.clone(),
+            )
+            .await
         })
+    }
+}
+
+/// Run one input per stage with a common cancellation baseline and ordered outcomes.
+pub(super) async fn run_branches(
+    stages: &[Stage],
+    max_concurrency: usize,
+    mut interrupt: AgentInterruptToken,
+    input: impl Fn(usize) -> Msg,
+) -> Result<ParallelOutput, ParallelError> {
+    // Mark invocation inside each lazy future, rather than when queued,
+    // so interruption can distinguish dispatched work from untouched work.
+    let started: Vec<_> = stages.iter().map(|_| AtomicBool::new(false)).collect();
+    let mut branches: Vec<_> = stages
+        .iter()
+        .enumerate()
+        .map(|(index, stage)| ParallelBranchResult {
+            branch: index + 1,
+            agent_name: stage.name.clone(),
+            outcome: ParallelBranchOutcome::NotStarted,
+        })
+        .collect();
+    let mut active = FuturesUnordered::new();
+    let mut next = 0;
+    let cause = loop {
+        if interrupt.is_interrupted() {
+            break Some(ParallelFailure::Interrupted);
+        }
+        while next < stages.len() && active.len() < max_concurrency {
+            active.push(branch_reply(
+                next,
+                &stages[next],
+                input(next),
+                &started[next],
+                interrupt.clone(),
+            ));
+            next += 1;
+        }
+        if active.is_empty() {
+            break branches
+                .iter()
+                .any(|branch| matches!(branch.outcome, ParallelBranchOutcome::Failed(_)))
+                .then_some(ParallelFailure::AgentFailures);
+        }
+        let item = tokio::select! {
+            biased;
+            () = interrupt.cancelled() => break Some(ParallelFailure::Interrupted),
+            result = active.next() => result,
+        };
+        let Some((index, result)) = item else {
+            continue;
+        };
+        let Some(result) = result else {
+            break Some(ParallelFailure::Interrupted);
+        };
+        branches[index].outcome = match result {
+            Ok(message) => ParallelBranchOutcome::Completed(message),
+            Err(error) => ParallelBranchOutcome::Failed(Box::new(error)),
+        };
+    };
+    drop(active);
+    if cause == Some(ParallelFailure::Interrupted) {
+        for (branch, started) in branches.iter_mut().zip(&started) {
+            if matches!(branch.outcome, ParallelBranchOutcome::NotStarted)
+                && started.load(Ordering::Relaxed)
+            {
+                branch.outcome = ParallelBranchOutcome::Interrupted;
+            }
+        }
+    }
+    match cause {
+        Some(cause) => Err(ParallelError { cause, branches }),
+        None => Ok(ParallelOutput { branches }),
     }
 }
 

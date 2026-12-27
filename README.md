@@ -106,6 +106,7 @@ cargo run --example hooks
 cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
+cargo run --example leader_worker
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -921,7 +922,7 @@ Dropping the stream releases it and cancels the selected operation without
 synthesizing a terminal event, rolling back effects or retrying. Pipeline
 interruption does not call the child's interrupt handle. Consume to the terminal
 event when agent finalization matters. Model selection is available through the
-separate `ModelRouter` below; leader/member delegation remains TODO. Offline streaming demo:
+separate `ModelRouter` below. Offline streaming demo:
 `cargo run --example routed_pipeline_stream`.
 
 ### Non-streaming routed checkpoints
@@ -1053,8 +1054,7 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 
 This checkpoint retains the already selected route; recovery does not rerun the
 classifier. `ModelRouter::run` returns the worker's `RoutedOutput` and does not add
-selector tokens to worker usage. Automatic selection checkpoint APIs and
-leader/member delegation remain TODO. Offline example:
+selector tokens to worker usage. Automatic selection checkpoints remain TODO. Offline example:
 `cargo run --example model_routed_pipeline`.
 
 `ModelRouter::stream(input).await?` reserves the same shared lock without calling
@@ -1074,6 +1074,39 @@ stream without polling EOF. Dropping stops local polling without a synthetic
 terminal, rollback or replay. Consume through the routed terminal for target
 state finalization. This API creates no checkpoint. Offline streaming example:
 `cargo run --example model_routed_pipeline_stream`.
+
+### Leader-Worker delegation
+
+`LeaderWorkerPipeline` uses one leader model twice: to assign distinct tasks to a
+subset of workers, then to synthesize a final answer. Unlike `ParallelPipeline`,
+workers do not all receive the same input. Run the [offline editor/reviewer
+example](examples/leader_worker.rs) with `cargo run --example leader_worker`.
+
+```rust
+let team = LeaderWorkerPipeline::new(
+    leader_model,
+    vec![(editor, "Draft notices".into()), (reviewer, "Check missing details".into())],
+    2, // maximum concurrent workers
+)?;
+let output = team.run(Msg::user("Draft and check a June 12 notice.")).await?;
+println!("{}", output.message.text_content("").unwrap_or_default());
+```
+
+The leader must support structured output. Pass workers as `Arc<dyn Agent>` with
+unique names and nonblank descriptions. Only visible input text goes to the
+leader. A complete plan must assign at least one task and use each selected
+name exactly once. Unknown names, blank tasks, extra fields or plain text JSON
+fail before any worker starts. Each worker receives only its task as a user
+message. Assignments may include user data; use trusted workers, independent
+sessions and their own tool permissions.
+
+On success, `output.plan` and `output.branches` follow plan order. Only visible
+text and completed JSON answers go back to the leader with the tasks and original
+input. The final message reports synthesis usage only. A worker failure does not
+cancel siblings, but skips synthesis. Errors preserve observed outcomes, including
+approval checkpoints. Raw branches may contain private data; do not log them publicly.
+Clones share a busy guard and interrupt handle. Cancellation cannot undo effects.
+This is one non-streaming round without automatic replay or pipeline checkpoints.
 
 ## Roadmap / TODO
 
@@ -1174,7 +1207,8 @@ after they have been exercised by working examples.
 - [x] Basic non-streaming model-assisted route selection with strict local allowlists
 - [x] Model-selected target streaming with shared cancellation and original events
 - [ ] Checkpointed automatic selection/recovery
-- [ ] Leader/member delegation
+- [x] Leader-Worker planning, bounded delegation and synthesis
+- [ ] Leader-Worker streaming and checkpointed recovery
 
 ### Storage Plugins
 

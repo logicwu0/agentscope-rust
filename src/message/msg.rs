@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{ContentBlock, Metadata, Role, Usage, generate_id, generate_timestamp};
+use super::{
+    ContentBlock, Metadata, Role, StructuredOutputState, Usage, generate_id, generate_timestamp,
+};
 
 /// A message exchanged within an `AgentScope` application.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -86,6 +88,29 @@ impl Msg {
             .collect::<Vec<_>>();
 
         (!text.is_empty()).then(|| text.join(separator))
+    }
+
+    /// Visible, complete worker output for delegation, never internal blocks or metadata.
+    pub(crate) fn worker_answer(&self) -> Option<String> {
+        if self.role != Role::Assistant {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for block in &self.content {
+            match block {
+                ContentBlock::Text(text) => parts.push(text.text.as_str()),
+                ContentBlock::StructuredOutput(json)
+                    if json.state() == StructuredOutputState::Complete =>
+                {
+                    parts.push(json.raw_output());
+                }
+                ContentBlock::ToolCall(_) | ContentBlock::StructuredOutput(_) => return None,
+                ContentBlock::Thinking(_) | ContentBlock::ToolResult(_) | ContentBlock::Data(_) => {
+                }
+            }
+        }
+        let answer = parts.join("\n");
+        (!answer.trim().is_empty()).then_some(answer)
     }
 
     fn text(name: impl Into<String>, role: Role, text: impl Into<String>) -> Self {
