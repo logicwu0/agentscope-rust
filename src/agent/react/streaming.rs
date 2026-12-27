@@ -153,14 +153,7 @@ impl ReActAgent {
                 let Some(response) = completed_response else {
                     return;
                 };
-                if let Err(error) = self.notify_hooks(&AgentHookEvent::AfterModelCall {
-                    step,
-                    response: response.clone(),
-                }).await {
-                    yield Ok(error_event(step, error));
-                    return;
-                }
-                if let Err(error) = ensure_not_interrupted(&interrupt) {
+                if let Err(error) = self.check_model_response(step, &response, &interrupt).await {
                     yield Ok(error_event(step, error));
                     return;
                 }

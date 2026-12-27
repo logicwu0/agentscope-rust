@@ -15,6 +15,39 @@ impl OffloadStore for Store {
 }
 
 #[tokio::test]
+async fn registering_reader_preserves_tool_middleware_and_mode() {
+    struct Block;
+    impl ToolMiddleware for Block {
+        fn before_tool_call<'a>(&'a self, _: ToolCallContext<'a>) -> MiddlewareFuture<'a> {
+            Box::pin(async { Err(MiddlewareError::new("blocked")) })
+        }
+    }
+
+    let executor = ToolExecutor::new(ToolRegistry::new())
+        .with_mode(ToolExecutionMode::Concurrent)
+        .with_tool_middleware(Block);
+    let config = ToolResultOffload::new(Arc::new(Store::default()), 1024, 64, 128).unwrap();
+    let agent = ReActAgent::new("test", MockChatModel::new("mock"), executor)
+        .unwrap()
+        .with_tool_result_offload(config)
+        .unwrap();
+    assert_eq!(agent.tools().mode(), ToolExecutionMode::Concurrent);
+    assert_eq!(agent.tools().tool_middleware().len(), 1);
+    let call = ToolCallBlock::complete(
+        "a",
+        "read_offloaded_text",
+        r#"{"id":"blob","offset":0,"max_bytes":32}"#,
+    )
+    .unwrap();
+    let result = agent
+        .tools()
+        .execute_one(&call, ToolContext::new())
+        .await
+        .unwrap();
+    assert_eq!(result.state(), ToolResultState::Denied);
+}
+
+#[tokio::test]
 async fn projection_preserves_identity_and_bounds_escaped_unicode_preview() {
     let store = Arc::new(Store::default());
     let config = ToolResultOffload::new(store.clone(), 1024, 512, 128).unwrap();

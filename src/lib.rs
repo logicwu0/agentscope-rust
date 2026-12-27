@@ -6,6 +6,7 @@ pub mod agent;
 pub mod context;
 pub mod memory;
 pub mod message;
+pub mod middleware;
 pub mod model;
 pub mod pipeline;
 pub mod tool;
@@ -43,6 +44,10 @@ pub use context::{
 #[cfg(feature = "sqlite")]
 pub use memory::SQLiteMemory;
 pub use memory::{InMemoryMemory, Memory, MemoryError, MemoryFuture, MemoryResult};
+pub use middleware::{
+    MiddlewareError, MiddlewareFuture, ModelMiddleware, ModelRequestContext, ModelResponseContext,
+    ToolCallContext, ToolMiddleware, ToolOutputFuture,
+};
 
 pub use model::{
     ChatEvent, ChatEventStream, ChatModel, ChatRequest, ChatRequestError, ChatResponse,

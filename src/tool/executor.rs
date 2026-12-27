@@ -6,7 +6,10 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::message::{Metadata, ToolCallBlock, ToolResultBlock, ToolResultState};
+use crate::{
+    ToolCallContext, ToolMiddleware,
+    message::{Metadata, ToolCallBlock, ToolResultBlock, ToolResultState},
+};
 
 use super::{ToolContext, ToolError, ToolFuture, ToolRegistry, ToolResult};
 
@@ -30,6 +33,7 @@ pub enum ToolExecutionMode {
 pub struct ToolExecutor {
     registry: Arc<ToolRegistry>,
     mode: ToolExecutionMode,
+    middleware: Vec<Arc<dyn ToolMiddleware>>,
 }
 
 impl ToolExecutor {
@@ -45,6 +49,7 @@ impl ToolExecutor {
         Self {
             registry,
             mode: ToolExecutionMode::Sequential,
+            middleware: Vec::new(),
         }
     }
 
@@ -67,6 +72,29 @@ impl ToolExecutor {
         &self.registry
     }
 
+    pub(crate) fn replace_registry(&mut self, registry: ToolRegistry) {
+        self.registry = Arc::new(registry);
+    }
+
+    /// Adds a policy for each validated invocation, including calls in batches.
+    #[must_use]
+    pub fn with_tool_middleware<M: ToolMiddleware + 'static>(self, middleware: M) -> Self {
+        self.with_shared_tool_middleware(Arc::new(middleware))
+    }
+
+    /// Adds a shared tool policy in request order.
+    #[must_use]
+    pub fn with_shared_tool_middleware(mut self, middleware: Arc<dyn ToolMiddleware>) -> Self {
+        self.middleware.push(middleware);
+        self
+    }
+
+    /// Returns the tool policies in request order.
+    #[must_use]
+    pub fn tool_middleware(&self) -> &[Arc<dyn ToolMiddleware>] {
+        &self.middleware
+    }
+
     /// Executes one call and converts dispatch failures into error results.
     ///
     /// # Errors
@@ -80,10 +108,48 @@ impl ToolExecutor {
         context: ToolContext,
     ) -> ToolFuture<'a, ToolResultBlock> {
         Box::pin(async move {
-            match self.registry.invoke(call, context).await {
-                Ok(result) => Ok(result),
-                Err(error) => error_result(call, error),
+            if self.middleware.is_empty() {
+                return self
+                    .registry
+                    .invoke(call, context)
+                    .await
+                    .or_else(|error| error_result(call, error));
             }
+            let (tool, input) = match self.registry.validate_call(call) {
+                Ok(validated) => validated,
+                Err(error) => return error_result(call, error),
+            };
+            let ctx = ToolCallContext {
+                call,
+                input: &input,
+                context: &context,
+            };
+            for layer in &self.middleware {
+                if let Err(error) = layer.before_tool_call(ctx).await {
+                    let mut metadata = Metadata::new();
+                    metadata.insert("middleware".into(), json!(error));
+                    return ToolResultBlock::finished(
+                        call.id(),
+                        call.name(),
+                        error.message,
+                        ToolResultState::Denied,
+                    )
+                    .map(|result| result.with_metadata(metadata))
+                    .map_err(|err| {
+                        ToolError::new(err.to_string()).with_code("invalid_tool_result")
+                    });
+                }
+            }
+            let mut result = match tool.invoke(call, context.clone()).await {
+                Ok(result) => result,
+                Err(error) => return error_result(call, error),
+            };
+            if result.state() == ToolResultState::Success {
+                for layer in self.middleware.iter().rev() {
+                    layer.after_tool_call(ctx, result.output_mut()).await;
+                }
+            }
+            Ok(result)
         })
     }
 
@@ -132,6 +198,7 @@ impl fmt::Debug for ToolExecutor {
             .debug_struct("ToolExecutor")
             .field("registry", &self.registry)
             .field("mode", &self.mode)
+            .field("middleware", &self.middleware.len())
             .finish()
     }
 }

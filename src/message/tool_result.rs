@@ -213,6 +213,10 @@ impl ToolResultBlock {
         &self.output
     }
 
+    pub(crate) fn output_mut(&mut self) -> &mut ToolResultOutput {
+        &mut self.output
+    }
+
     /// Replaces output while preserving identity, state, metadata and timestamps.
     #[must_use]
     pub fn with_output(mut self, output: impl Into<ToolResultOutput>) -> Self {

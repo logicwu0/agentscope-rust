@@ -116,18 +116,23 @@ impl ToolRegistry {
         call: &ToolCallBlock,
         context: ToolContext,
     ) -> ToolFuture<'a, ToolResultBlock> {
-        let Some(entry) = self.entries.get(call.name()) else {
-            let error = ToolError::new(format!("tool `{}` is not registered", call.name()))
-                .with_code("unknown_tool");
-            return Box::pin(async move { Err(error) });
-        };
-        let input = match call.parsed_input() {
-            Ok(input) => input,
-            Err(error) => {
-                let error = ToolError::new(error.to_string()).with_code("invalid_tool_input");
-                return Box::pin(async move { Err(error) });
-            }
-        };
+        match self.validate_call(call) {
+            Ok((tool, _)) => tool.invoke(call, context),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+
+    pub(super) fn validate_call(
+        &self,
+        call: &ToolCallBlock,
+    ) -> ToolResult<(&dyn Tool, serde_json::Value)> {
+        let entry = self.entries.get(call.name()).ok_or_else(|| {
+            ToolError::new(format!("tool `{}` is not registered", call.name()))
+                .with_code("unknown_tool")
+        })?;
+        let input = call
+            .parsed_input()
+            .map_err(|error| ToolError::new(error.to_string()).with_code("invalid_tool_input"))?;
         if let Err(error) = entry.validator.validate(&input) {
             let location = error.instance_path();
             let message = if location.as_str().is_empty() {
@@ -135,10 +140,9 @@ impl ToolRegistry {
             } else {
                 format!("tool input at `{location}` does not match its JSON Schema: {error}")
             };
-            let error = ToolError::new(message).with_code("tool_schema_mismatch");
-            return Box::pin(async move { Err(error) });
+            return Err(ToolError::new(message).with_code("tool_schema_mismatch"));
         }
-        entry.tool.invoke(call, context)
+        Ok((entry.tool.as_ref(), input))
     }
 }
 

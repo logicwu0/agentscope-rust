@@ -23,6 +23,7 @@ enum Recovery {
 }
 
 struct Plan {
+    is_retry: bool,
     checkpoint: PendingToolCalls,
     execution: Option<PendingToolExecution>,
     decisions: BTreeMap<String, ToolConfirmationDecision>,
@@ -102,6 +103,7 @@ impl ReActAgent {
     }
 
     async fn recovery_plan(&self, reply_id: &str, recovery: Recovery) -> AgentResult<Plan> {
+        let is_retry = matches!(recovery, Recovery::Retry);
         let (checkpoint, execution, confirmations, supplied) = match recovery {
             Recovery::Confirm(confirmations) => {
                 if let Some(checkpoint) = lock(&self.pending_tool_execution).clone() {
@@ -178,6 +180,7 @@ impl ReActAgent {
             .cloned()
             .collect();
         Ok(Plan {
+            is_retry,
             checkpoint,
             execution,
             decisions,
@@ -219,7 +222,7 @@ impl ReActAgent {
                     () = interrupt.cancelled(), if !plan.approved.is_empty() => {
                         Err(AgentError::ToolExecutionInDoubt { checkpoint: plan.execution.clone().expect("approved calls have a checkpoint") })
                     }
-                    results = self.execute_confirmed_tools(&plan.approved, plan.execution.as_ref()) => results,
+                    results = self.execute_confirmed_tools(&plan.approved, plan.execution.as_ref(), plan.is_retry) => results,
                 };
                 match execution.and_then(|results| reconciled_result_map(&plan.checkpoint, &plan.decisions, results)) {
                     Ok(results) => results,

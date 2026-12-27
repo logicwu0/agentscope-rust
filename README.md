@@ -103,6 +103,8 @@ configuration file:
 
 ```shell
 cargo run --example hooks
+cargo run --example middleware
+cargo run --example tool_middleware
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -322,6 +324,50 @@ recovery retrieves again and may see changed external data. Summary generation a
 automatic-compaction probes do not retrieve context; a later augmented request can
 still exceed budget and fail without another compaction attempt. This extension is
 not a general planner, an algorithm implementation, or a Python service integration.
+
+### Model middleware
+
+Register a `ModelMiddleware` with `agent.with_model_middleware(policy)` or share
+one via `with_shared_model_middleware`. Run `cargo run --example middleware` to
+inspect a modified request offline. Unlike read-only lifecycle hooks, middleware
+can change generation options and add trusted system instructions for one step.
+Use `ContextAugmenter` for retrieved reference data, not system instructions.
+
+1. After context retrieval, `before_model_call` runs in registration order.
+   Each layer sees previous edits. Instructions are pinned after the base system
+   prompt. Budget checks run next, then the before-model hook sees the final request.
+2. On a complete response, `after_model_call` runs in reverse order before the
+   after-model hook, assistant memory writes and tool execution. This is a
+   read-only check, not a cleanup handler or a filter for already streamed deltas.
+
+Returning `MiddlewareError` stops the chain with `AgentError::Middleware` (a terminal
+`AgentEvent::Error` when streaming). It does not roll back user input or earlier
+steps. Pending checks can be interrupted. Recovery runs policies again for the
+next model step; summaries and compaction probes skip them. Reattach middleware
+when restoring state. Request edits are not stored in memory or snapshots.
+
+### Tool middleware
+
+Register `ToolMiddleware` on a `ToolExecutor` or `ReActAgent` with
+`with_tool_middleware(policy)` or `with_shared_tool_middleware(shared)`.
+Run `cargo run --example tool_middleware` offline to see a private lookup
+denied and a public roster reduced to a count.
+
+- After lookup and JSON Schema validation, `before_tool_call` checks the call,
+  parsed input and context in registration order. These are read-only, including
+  approved arguments and idempotency keys. Returning `MiddlewareError` stops
+  that call before dispatch. The model receives a `Denied` result with the
+  message; details are in `metadata["middleware"]`. Other calls still run.
+- On success, `after_tool_call` can edit the output in reverse registration
+  order before agent hooks, memory and tool-finished events. It cannot undo
+  side effects or change result metadata, errors or raw idempotency records.
+- The same checks apply to streamed replies, approved calls and explicit retries.
+  Denying a retry preserves the uncertain execution checkpoint. User-denied
+  calls and externally supplied results skip the executor. Direct calls to
+  `ToolRegistry::invoke` or the tool itself also bypass executor policies.
+
+Reattach policies on restore. Keep them cancellation-safe and allow for
+overlapping calls in concurrent mode. Do not include secrets in rejection messages.
 
 ### Model-input context policies
 
@@ -1050,7 +1096,7 @@ after they have been exercised by working examples.
 - [x] Implement a tool registry and JSON Schema input validation
 - [ ] Generate JSON Schema from Rust types
 - [ ] Support tool groups and dynamic tool selection
-- [ ] Add tool execution middleware
+- [x] Add tool execution middleware
 - [ ] Add a procedural macro for ergonomic Rust tool definitions
 
 ### Milestone 4 — Memory and Agents
@@ -1069,6 +1115,7 @@ after they have been exercised by working examples.
 - [x] Define a serializable streaming agent event protocol
 - [x] Implement streaming `ReActAgent` execution
 - [x] Add read-only asynchronous lifecycle hooks
+- [x] Add model request middleware and completed-response checks
 - [x] Add direct external-message observation
 - [x] Add instance-level cooperative interruption
 - [x] Add versioned manual agent state snapshot and atomic restoration

@@ -86,6 +86,8 @@ let response = model
 
 ```shell
 cargo run --example hooks
+cargo run --example middleware
+cargo run --example tool_middleware
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -272,6 +274,43 @@ cargo run -p agentscope-chat -- --user alice --session deepseek
 重新配置，且恢复会再次检索，结果可能变化。摘要生成及自动压缩预算探测不会调用扩展，
 因此后续增强输入仍可能超预算，此时直接失败，不会自动再压缩。
 本功能是算法接入点，不是规划算法、ReasoningBank 实现或 Python 服务集成。
+
+### 模型中间件
+
+实现 `ModelMiddleware`，用 `agent.with_model_middleware(policy)` 注册，或通过
+`with_shared_model_middleware` 共享实例。运行 `cargo run --example middleware`
+可离线查看修改后的请求。与只读 Hook 不同，中间件可以调整本步的生成参数、追加
+可信系统指令。检索到的参考资料应交给 `ContextAugmenter`，不要作为系统指令传入。
+
+1. 补充上下文后，按注册顺序调用 `before_model_call`，每层都能看到前面各层的修改。
+   新指令固定在原系统提示之后，随后检查 Token 预算，模型调用前 Hook 看到的是最终请求。
+2. 收到完整响应后，按注册的逆序调用 `after_model_call`，通过检查后才会执行模型调用后
+   Hook、写入助手消息或执行工具。这一步只读，不用于清理资源，也不能撤回已发送的流式增量。
+
+返回 `MiddlewareError` 会停止后续处理并产生 `AgentError::Middleware`（流式为终止事件
+`AgentEvent::Error`），不会回滚已写入的用户输入或之前的步骤。等待中的中间件可被中断。
+恢复后下一次模型调用会重新运行中间件；摘要生成和自动压缩探测不会运行它。
+请求修改不写入会话或快照，恢复状态时需重新配置中间件。
+
+### 工具中间件
+
+在 `ToolExecutor` 或 `ReActAgent` 上通过 `with_tool_middleware(policy)` 或
+`with_shared_tool_middleware(shared)` 注册 `ToolMiddleware`。运行离线示例
+`cargo run --example tool_middleware`，可看到私有组查询被拒绝，公开组只返回人数。
+
+- 查找到工具且通过 JSON Schema 校验后，按注册顺序执行 `before_tool_call`。
+  可以只读检查调用、解析后的参数和工具上下文，不能改写审批参数或幂等键。
+  返回 `MiddlewareError` 会阻止本次执行，模型收到带拒绝原因的 `Denied` 结果，
+  详细信息在 `metadata["middleware"]` 中。同批其他工具照常执行。
+- 执行成功后，逆序调用 `after_tool_call`，可在结果交给 Agent 的完成 Hook、会话
+  和工具完成事件前修改输出。它不能撤销已发生的副作用，也不修改结果元数据、
+  错误或幂等存储中的原始记录。
+- 流式回复、获批执行和显式重试均经过检查。拒绝重试会保留原来的不确定执行检查点。
+  用户拒绝的调用和外部核对结果不经过执行器。直接调用 `ToolRegistry::invoke`
+  或工具本身也不会运行执行器的中间件。
+
+恢复状态时需重新配置中间件。实现应支持取消，并考虑并发模式下多个调用同时执行。
+拒绝信息会进入模型上下文，请勿包含敏感数据。
 
 ### 模型输入上下文策略
 
@@ -847,7 +886,7 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 - [x] 实现工具注册表和 JSON Schema 输入校验
 - [ ] 从 Rust 类型生成 JSON Schema
 - [ ] 支持工具分组和动态工具选择
-- [ ] 添加工具执行中间件
+- [x] 添加工具执行中间件
 - [ ] 提供便于定义 Rust 工具的过程宏
 
 ### 里程碑 4——记忆与 Agent
@@ -866,6 +905,7 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 - [x] 定义可序列化的流式 Agent 事件协议
 - [x] 实现流式 `ReActAgent` 执行
 - [x] 支持只读异步生命周期 Hook
+- [x] 支持模型请求中间件与完整响应检查
 - [x] 支持直接观察外部消息
 - [x] 支持实例级协作式中断
 - [x] 支持版本化的手动 Agent 状态快照与原子恢复

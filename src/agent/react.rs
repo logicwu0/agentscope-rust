@@ -2,6 +2,7 @@
 
 mod auto_compaction;
 mod compaction;
+mod middleware;
 mod recovery_stream;
 mod streaming;
 
@@ -46,6 +47,7 @@ pub struct ReActAgent {
     token_budget: Option<crate::TokenBudget>,
     memory: Option<Arc<dyn Memory>>,
     hooks: Vec<Arc<dyn AgentHook>>,
+    model_middleware: Vec<Arc<dyn crate::ModelMiddleware>>,
     context_augmenters: Vec<Arc<dyn crate::ContextAugmenter>>,
     interrupt: AgentInterruptHandle,
     state_binding: Option<Arc<StateBinding>>,
@@ -111,6 +113,7 @@ impl ReActAgent {
             token_budget: None,
             memory: None,
             hooks: Vec::new(),
+            model_middleware: Vec::new(),
             context_augmenters: Vec::new(),
             interrupt: AgentInterruptHandle::new(),
             state_binding: None,
@@ -445,7 +448,7 @@ impl ReActAgent {
             () = interrupt.cancelled() => {
                 return Err(AgentError::ToolExecutionInDoubt { checkpoint: execution });
             }
-            results = self.execute_confirmed_tools(&approved, Some(&execution)) => results?,
+            results = self.execute_confirmed_tools(&approved, Some(&execution), true) => results?,
         };
         self.resolve_tool_execution_without_state_store(reply_id, results)
             .await
@@ -498,12 +501,8 @@ impl ReActAgent {
                         "complete generation returned a partial response".to_owned(),
                     ));
                 }
-                self.notify_hooks(&AgentHookEvent::AfterModelCall {
-                    step: step + 1,
-                    response: response.clone(),
-                })
-                .await?;
-                ensure_not_interrupted(&interrupt)?;
+                self.check_model_response(step + 1, &response, &interrupt)
+                    .await?;
                 let finish_reason = response.finish_reason;
                 let calls = response
                     .tool_calls()
@@ -625,7 +624,7 @@ impl ReActAgent {
             () = interrupt.cancelled(), if !approved.is_empty() => {
                 (Vec::new(), true)
             }
-            results = self.execute_confirmed_tools(&approved, execution.as_ref()) => {
+            results = self.execute_confirmed_tools(&approved, execution.as_ref(), false) => {
                 (results?, false)
             }
         };
@@ -686,6 +685,7 @@ impl ReActAgent {
         &self,
         calls: &[ToolCallBlock],
         execution: Option<&PendingToolExecution>,
+        is_retry: bool,
     ) -> AgentResult<Vec<ToolResultBlock>> {
         let contexts = calls
             .iter()
@@ -716,14 +716,16 @@ impl ReActAgent {
             .map_err(AgentError::Tool),
         }?;
         if results.iter().any(|result| {
-            matches!(
-                result
-                    .metadata
-                    .get("error")
-                    .and_then(|error| error.get("code"))
-                    .and_then(serde_json::Value::as_str),
-                Some("idempotency_in_doubt" | "tool_execution_in_doubt")
-            )
+            // Denying a retry says nothing about effects of the earlier attempt.
+            (is_retry && result.state() == ToolResultState::Denied)
+                || matches!(
+                    result
+                        .metadata
+                        .get("error")
+                        .and_then(|error| error.get("code"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("idempotency_in_doubt" | "tool_execution_in_doubt")
+                )
         }) {
             if let Some(checkpoint) = execution {
                 return Err(AgentError::ToolExecutionInDoubt {
@@ -1106,7 +1108,7 @@ impl ReActAgent {
             }
         }
         registry.register(config.reader()?)?;
-        self.tools = ToolExecutor::new(registry).with_mode(self.tools.mode());
+        self.tools.replace_registry(registry);
         self.tool_result_offload = Some(config);
         Ok(self)
     }
@@ -1146,6 +1148,9 @@ impl ReActAgent {
         let count = additions.len();
         request.messages.splice(pinned..pinned, additions);
         pinned += count;
+        pinned += self
+            .apply_model_middleware(step, &mut request, interrupt)
+            .await?;
         let request = match &self.token_budget {
             Some(budget) => budget
                 .apply_with_pinned_prefix(request, pinned)
@@ -1221,6 +1226,7 @@ impl fmt::Debug for ReActAgent {
             .field("options", &self.options)
             .field("has_memory", &self.memory.is_some())
             .field("hooks", &self.hooks.len())
+            .field("model_middleware", &self.model_middleware.len())
             .field("context_augmenters", &self.context_augmenters.len())
             .field("interrupt", &self.interrupt)
             .field("state_binding", &self.state_key())

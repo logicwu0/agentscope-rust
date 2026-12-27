@@ -99,6 +99,8 @@ pub enum AgentError {
     },
     /// A lifecycle hook failed.
     Hook(AgentHookError),
+    /// A middleware rejected the current model step.
+    Middleware(crate::MiddlewareError),
     /// Supplementary context retrieval failed before calling the model.
     ContextAugmentation(crate::ContextAugmentationError),
     /// The caller interrupted the in-flight agent operation.
@@ -157,6 +159,7 @@ impl fmt::Display for AgentError {
                 "agent state belongs to {found:?}, but target agent is {expected:?}"
             ),
             Self::Hook(error) => write!(formatter, "agent lifecycle hook failed: {error}"),
+            Self::Middleware(error) => write!(formatter, "model middleware failed: {error}"),
             Self::ContextAugmentation(error) => {
                 write!(formatter, "context augmentation failed: {error}")
             }
@@ -184,6 +187,7 @@ impl std::error::Error for AgentError {
             Self::Memory(error) => Some(error),
             Self::StateStore(error) => Some(error),
             Self::Hook(error) => Some(error),
+            Self::Middleware(error) => Some(error),
             Self::ContextAugmentation(error) => Some(error),
             Self::EmptyName
             | Self::ZeroMaxSteps
