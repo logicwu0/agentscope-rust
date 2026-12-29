@@ -4,7 +4,8 @@ use super::super::{
     ParallelError, ParallelFailure, ParallelFuture, ParallelOutput, ParallelPipeline, branch_reply,
 };
 use super::{
-    ParallelBranchCheckpoint, ParallelRecord, ParallelStore, checkpoint_error, load_record,
+    BranchProgress, ParallelBranchCheckpoint, ParallelRecord, ParallelStore, Progress,
+    checkpoint_error, load_record,
 };
 use crate::{Msg, StateKey, agent::AgentInterruptToken};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -73,106 +74,99 @@ impl ParallelPipeline {
         &self,
         store: &dyn ParallelStore,
         key: StateKey,
-        mut record: ParallelRecord,
-        mut interrupt: AgentInterruptToken,
+        record: ParallelRecord,
+        interrupt: AgentInterruptToken,
     ) -> Result<ParallelOutput, ParallelError> {
-        let ready: Vec<_> = record
-            .checkpoint
-            .branches
-            .iter()
-            .enumerate()
-            .filter_map(|(index, branch)| {
-                matches!(branch, ParallelBranchCheckpoint::Ready).then_some(index)
-            })
-            .collect();
-        let started: Vec<_> = self
-            .branches
-            .iter()
-            .map(|_| AtomicBool::new(false))
-            .collect();
-        let mut active = FuturesUnordered::new();
-        let mut next = 0;
-        loop {
+        let mut progress = Progress { store, key, record };
+        execute_branches(
+            &self.branches,
+            self.max_concurrency,
+            &mut progress,
+            interrupt,
+        )
+        .await
+    }
+}
+
+pub(in crate::pipeline) async fn execute_branches(
+    stages: &[crate::pipeline::Stage],
+    limit: usize,
+    progress: &mut impl BranchProgress,
+    mut interrupt: AgentInterruptToken,
+) -> Result<ParallelOutput, ParallelError> {
+    let ready: Vec<_> = progress
+        .checkpoint()
+        .branches
+        .iter()
+        .enumerate()
+        .filter_map(|(index, branch)| {
+            matches!(branch, ParallelBranchCheckpoint::Ready).then_some(index)
+        })
+        .collect();
+    let started: Vec<_> = stages.iter().map(|_| AtomicBool::new(false)).collect();
+    let mut active = FuturesUnordered::new();
+    let mut next = 0;
+    loop {
+        if interrupt.is_interrupted() {
+            return Err(checkpoint_error(
+                Some(progress.checkpoint()),
+                ParallelFailure::Interrupted,
+            ));
+        }
+        while next < ready.len() && active.len() < limit {
             if interrupt.is_interrupted() {
                 return Err(checkpoint_error(
-                    Some(&record.checkpoint),
+                    Some(progress.checkpoint()),
                     ParallelFailure::Interrupted,
                 ));
             }
-            while next < ready.len() && active.len() < self.max_concurrency {
-                if interrupt.is_interrupted() {
-                    return Err(checkpoint_error(
-                        Some(&record.checkpoint),
-                        ParallelFailure::Interrupted,
-                    ));
-                }
-                let index = ready[next];
-                let mut checkpoint = record.checkpoint.clone();
-                checkpoint.branches[index] = ParallelBranchCheckpoint::InFlight;
-                record = store
-                    .save(key.clone(), Some(record.revision), checkpoint)
-                    .await
-                    .map_err(|error| {
-                        checkpoint_error(
-                            Some(&record.checkpoint),
-                            ParallelFailure::Store(error.to_string()),
-                        )
-                    })?;
-                // Keep the committed marker even when cancellation wins before
-                // invocation. It is conservative evidence, never replay authority.
-                if interrupt.is_interrupted() {
-                    return Err(checkpoint_error(
-                        Some(&record.checkpoint),
-                        ParallelFailure::Interrupted,
-                    ));
-                }
-                active.push(branch_reply(
-                    index,
-                    &self.branches[index],
-                    record.checkpoint.input.clone(),
-                    &started[index],
-                    interrupt.clone(),
-                ));
-                next += 1;
-            }
-            if active.is_empty() {
-                return record.checkpoint.finished_result().unwrap_or_else(|| {
-                    Err(checkpoint_error(
-                        Some(&record.checkpoint),
-                        ParallelFailure::UnsafeResume(
-                            "checkpoint is not structurally complete".into(),
-                        ),
-                    ))
-                });
-            }
-            let item = tokio::select! {
-                biased;
-                () = interrupt.cancelled() => return Err(checkpoint_error(Some(&record.checkpoint), ParallelFailure::Interrupted)),
-                item = active.next() => item,
-            };
-            let Some((index, result)) = item else {
-                continue;
-            };
-            let Some(result) = result else {
+            let index = ready[next];
+            progress
+                .commit(index, ParallelBranchCheckpoint::InFlight)
+                .await?;
+            // Keep the committed marker even when cancellation wins before
+            // invocation. It is conservative evidence, never replay authority.
+            if interrupt.is_interrupted() {
                 return Err(checkpoint_error(
-                    Some(&record.checkpoint),
+                    Some(progress.checkpoint()),
                     ParallelFailure::Interrupted,
                 ));
-            };
-            let mut checkpoint = record.checkpoint.clone();
-            checkpoint.branches[index] = match result {
-                Ok(message) => ParallelBranchCheckpoint::Completed(message),
-                Err(error) => ParallelBranchCheckpoint::Failed(Box::new(error)),
-            };
-            record = store
-                .save(key.clone(), Some(record.revision), checkpoint)
-                .await
-                .map_err(|error| {
-                    checkpoint_error(
-                        Some(&record.checkpoint),
-                        ParallelFailure::Store(error.to_string()),
-                    )
-                })?;
+            }
+            active.push(branch_reply(
+                index,
+                &stages[index],
+                progress.input(index),
+                &started[index],
+                interrupt.clone(),
+            ));
+            next += 1;
         }
+        if active.is_empty() {
+            return progress.checkpoint().finished_result().unwrap_or_else(|| {
+                Err(checkpoint_error(
+                    Some(progress.checkpoint()),
+                    ParallelFailure::UnsafeResume("checkpoint is not structurally complete".into()),
+                ))
+            });
+        }
+        let item = tokio::select! {
+            biased;
+            () = interrupt.cancelled() => return Err(checkpoint_error(Some(progress.checkpoint()), ParallelFailure::Interrupted)),
+            item = active.next() => item,
+        };
+        let Some((index, result)) = item else {
+            continue;
+        };
+        let Some(result) = result else {
+            return Err(checkpoint_error(
+                Some(progress.checkpoint()),
+                ParallelFailure::Interrupted,
+            ));
+        };
+        let state = match result {
+            Ok(message) => ParallelBranchCheckpoint::Completed(message),
+            Err(error) => ParallelBranchCheckpoint::Failed(Box::new(error)),
+        };
+        progress.commit(index, state).await?;
     }
 }

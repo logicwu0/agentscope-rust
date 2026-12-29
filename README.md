@@ -107,6 +107,8 @@ cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
 cargo run --example leader_worker
+cargo run --example leader_worker_stream
+cargo run --example leader_worker_checkpoint
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -1123,7 +1125,60 @@ input. The final message reports synthesis usage only. A worker failure does not
 cancel siblings, but skips synthesis. Errors preserve observed outcomes, including
 approval checkpoints. Raw branches may contain private data; do not log them publicly.
 Clones share a busy guard and interrupt handle. Cancellation cannot undo effects.
-This is one non-streaming round without automatic replay or pipeline checkpoints.
+Plain `run` and `stream` run one round without creating a checkpoint.
+
+### Streaming Leader-Worker delegation
+
+Run the [offline streaming example](examples/leader_worker_stream.rs) with
+`cargo run --example leader_worker_stream`. Use `team.stream(input).await?` and
+poll with `StreamExt::next`. Preparation only reserves the same lock as `run`;
+an overlapping operation returns `Busy`.
+
+1. The first poll requests one non-streaming structured plan. `PlanReady`
+   contains the entire validated plan; no worker starts before the next poll.
+2. `WorkerStarted`, `WorkerEvent` and `WorkerFinished` can interleave across
+   workers. Branches are numbered from 1 in plan order. Nested agent events
+   can contain private reasoning and tool data; select what to display.
+3. After all workers succeed, `SynthesisStarted` precedes visible leader
+   `SynthesisDelta` fragments. The leader must also support streaming.
+   Treat fragments as provisional: only the top-level `Finished` carries the
+   validated final answer. A top-level `Error` preserves available outcomes.
+
+The lock is released before the terminal event or on drop. Dropping stops
+local polling; use `team.interrupt_handle().interrupt()` and keep reading to
+receive interruption diagnostics. Neither action rolls back external effects.
+
+### Leader-Worker checkpoint recovery
+
+Run `cargo run --example leader_worker_checkpoint` for an [offline example](examples/leader_worker_checkpoint.rs)
+that stops after one worker commits and resumes in non-streaming mode.
+Use `InMemoryLeaderWorkerStore` for local experiments or the [SQLite plugin](plugins/agentscope-state-sqlite/README.md)
+for recovery after a restart.
+
+| Operation | Non-streaming | Streaming |
+| --- | --- | --- |
+| Start with an unused key | `run_checkpointed(&store, key, input)` | `stream_checkpointed(&store, key, input)` |
+| Continue saved work | `resume_checkpointed(&store, key)` | `resume_checkpointed_stream(&store, key)` |
+
+The validated plan is the first commit, before worker dispatch. Until then a
+cancelled run may have no record. Resume reuses the plan and dispatches only
+`Ready` workers. Keep the leader model name and worker catalog unchanged;
+the concurrency limit and streaming mode can change. Use a single active
+runner per key. Revision checks protect writes, not exactly-once model calls.
+
+- `PlanReady`, `WorkerFinished` and top-level `Finished` acknowledge saved progress.
+  Nested worker events and synthesis deltas do not. An unfinished synthesis
+  restarts from the saved answers. For a finished run, load the record with
+  `store.load(&key).await?` and read `record.checkpoint.finished_output()` instead of resuming.
+- An `InFlight` marker blocks resume even if the worker may not have started.
+  Failed workers are not retried. Inspect the worker's state and external effects
+  first. Supply a verified assistant reply named for the worker via
+  `team.reconcile_checkpointed(&store, key, revision, branch, reply).await?`
+  for an in-flight, failed or unusable reply. Branch numbers start at 1 in
+  plan order. Reload after each correction or uncertain write, then resume.
+- The record includes private tasks and raw replies. Protect the store and
+  configure each worker's durable session separately. Pipeline recovery does
+  not restore agent memory, approve tools or roll back side effects.
 
 ## Roadmap / TODO
 
@@ -1225,7 +1280,8 @@ after they have been exercised by working examples.
 - [x] Model-selected target streaming with shared cancellation and original events
 - [ ] Checkpointed automatic selection/recovery
 - [x] Leader-Worker planning, bounded delegation and synthesis
-- [ ] Leader-Worker streaming and checkpointed recovery
+- [x] Leader-Worker streams with worker progress and incremental synthesis
+- [x] Leader-Worker checkpointed recovery, SQLite persistence and explicit reconciliation
 
 ### Storage Plugins
 

@@ -12,8 +12,10 @@ pub mod pipeline;
 pub mod tool;
 
 pub use pipeline::{
-    InMemoryParallelStore, InMemoryPipelineStore, InMemoryRoutedStore, LeaderWorkerError,
-    LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline, ModelRouter,
+    InMemoryLeaderWorkerStore, InMemoryParallelStore, InMemoryPipelineStore, InMemoryRoutedStore,
+    LEADER_WORKER_CHECKPOINT_VERSION, LeaderWorkerCheckpoint, LeaderWorkerError, LeaderWorkerEvent,
+    LeaderWorkerEventStream, LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline,
+    LeaderWorkerRecord, LeaderWorkerStore, LeaderWorkerStreamFuture, ModelRouter,
     ModelRouterConfigError, PARALLEL_CHECKPOINT_VERSION, PIPELINE_CHECKPOINT_VERSION,
     ParallelBranchCheckpoint, ParallelBranchOutcome, ParallelBranchResult, ParallelCheckpoint,
     ParallelError, ParallelEvent, ParallelEventStream, ParallelFailure, ParallelFuture,

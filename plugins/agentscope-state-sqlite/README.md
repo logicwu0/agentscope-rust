@@ -2,10 +2,29 @@
 
 This optional workspace plugin provides `SQLiteStateStore` for agent snapshots,
 `SQLitePipelineStore` for sequential progress, `SQLiteParallelStore` for parallel
-branch progress, and `SQLiteRoutedStore` for explicit routed progress. Each uses
+branch progress, `SQLiteLeaderWorkerStore` for planned delegation, and
+`SQLiteRoutedStore` for explicit routed progress. Each uses
 independent tables and schema metadata, so they can share a database and even a
 `StateKey` without overwriting each other. Separate agents still need distinct
 state keys to preserve independent conversations.
+
+`SQLiteLeaderWorkerStore` keeps the plan, worker states and final answer in a
+single revisioned row in `agentscope_leader_worker_checkpoints`. Reopen the
+same database with the original key and catalog to resume without replanning.
+
+```rust
+use agentscope::{LeaderWorkerStore, StateKey};
+use agentscope_state_sqlite::SQLiteLeaderWorkerStore;
+
+let store = SQLiteLeaderWorkerStore::open("agentscope.db").await?;
+let key = StateKey::new("alice", "notice-1")?;
+let output = team.run_checkpointed(&store, key.clone(), input).await?;
+// On restart, inspect the saved record before resuming unfinished work.
+let record = store.load(&key).await?;
+```
+
+See [recovery rules](../../README.md#leader-worker-checkpoint-recovery) /
+[检查点恢复说明](../../README.zh-CN.md#leader-worker-检查点恢复).
 
 ```rust
 use agentscope::{RoutedStore, StateKey};

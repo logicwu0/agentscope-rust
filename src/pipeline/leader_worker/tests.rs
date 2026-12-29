@@ -2,6 +2,9 @@ use crate::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod checkpoint;
+mod streaming;
+
 fn worker(name: &str, model: Arc<MockChatModel>) -> Arc<dyn Agent> {
     Arc::new(ReActAgent::from_shared(name, model, ToolExecutor::new(ToolRegistry::new())).unwrap())
 }

@@ -1,12 +1,25 @@
 //! One structured plan, bounded worker execution, then one leader synthesis.
 
+mod checkpoint;
+pub use checkpoint::{
+    InMemoryLeaderWorkerStore, LEADER_WORKER_CHECKPOINT_VERSION, LeaderWorkerCheckpoint,
+    LeaderWorkerRecord, LeaderWorkerStore,
+};
 mod protocol;
+mod streaming;
 
-use super::{PipelineConfigError, Stage, parallel::run_branches, stages};
+pub use streaming::{LeaderWorkerEvent, LeaderWorkerEventStream, LeaderWorkerStreamFuture};
+
+use super::{
+    PipelineConfigError, Stage,
+    parallel::{execute_branches, run_branches},
+    stages,
+};
 use crate::{
     Agent, AgentInterruptHandle, AgentInterruptToken, ChatModel, ChatRequest, ChatResponse,
-    ModelError, Msg, ParallelBranchResult, ParallelFailure, Usage,
+    ModelError, Msg, ParallelBranchResult, ParallelError, ParallelFailure, Usage,
 };
+use checkpoint::Start;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, sync::Arc};
 use tokio::sync::Mutex;
@@ -51,6 +64,8 @@ pub enum LeaderWorkerFailure {
     InvalidWorkerReply(String),
     Synthesis(ModelError),
     InvalidSynthesis,
+    Store(String),
+    UnsafeResume(String),
 }
 
 /// Ordered diagnostics, not a resumable checkpoint. Protect provider and agent errors.
@@ -71,6 +86,23 @@ impl From<LeaderWorkerFailure> for LeaderWorkerError {
     }
 }
 
+impl LeaderWorkerError {
+    fn workers(plan: WorkerPlan, error: ParallelError) -> Self {
+        let cause = match error.cause {
+            ParallelFailure::Interrupted => LeaderWorkerFailure::Interrupted,
+            ParallelFailure::Store(message) => LeaderWorkerFailure::Store(message),
+            ParallelFailure::UnsafeResume(message) => LeaderWorkerFailure::UnsafeResume(message),
+            ParallelFailure::Busy => LeaderWorkerFailure::Busy,
+            ParallelFailure::AgentFailures => LeaderWorkerFailure::WorkerFailures,
+        };
+        Self {
+            cause,
+            plan: Some(plan),
+            branches: error.branches,
+        }
+    }
+}
+
 impl fmt::Display for LeaderWorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use LeaderWorkerFailure as Failure;
@@ -78,7 +110,9 @@ impl fmt::Display for LeaderWorkerError {
             Failure::Busy => "leader-worker pipeline is busy",
             Failure::Interrupted => "leader-worker pipeline interrupted",
             Failure::EmptyInput => "leader needs nonblank visible input",
-            Failure::UnsupportedModel => "leader requires structured output support",
+            Failure::UnsupportedModel => {
+                "leader needs structured output and, for streaming runs, streaming support"
+            }
             Failure::Planning(_) => "leader planning failed",
             Failure::InvalidPlan => "leader returned an invalid worker plan",
             Failure::WorkerFailures => "one or more workers failed",
@@ -87,6 +121,10 @@ impl fmt::Display for LeaderWorkerError {
             }
             Failure::Synthesis(_) => "leader synthesis failed",
             Failure::InvalidSynthesis => "leader returned an invalid final answer",
+            Failure::Store(reason) => return write!(f, "leader-worker checkpoint store: {reason}"),
+            Failure::UnsafeResume(reason) => {
+                return write!(f, "unsafe leader-worker resume: {reason}");
+            }
         })
     }
 }
@@ -173,44 +211,49 @@ impl LeaderWorkerPipeline {
     pub async fn run(&self, input: Msg) -> Result<LeaderWorkerOutput, LeaderWorkerError> {
         use LeaderWorkerFailure as Failure;
         let _guard = self.operation.try_lock().map_err(|_| Failure::Busy)?;
-        let mut interrupt = self.interrupt.token();
-        let text = input
-            .text_content("\n")
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(Failure::EmptyInput)?;
-        let request = self.plan_request(&text)?;
-        let response = self
-            .generate(request, &mut interrupt, Failure::Planning)
-            .await?;
-        let plan = self.decode_plan(&response)?;
-        let selected: Vec<_> = plan
-            .assignments
-            .iter()
-            .map(|a| self.workers[&a.worker].clone())
-            .collect();
-        let branches = match run_branches(&selected, self.max_concurrency, interrupt.clone(), |i| {
-            Msg::user(&plan.assignments[i].task)
-        })
-        .await
-        {
-            Ok(output) => output.branches,
-            Err(error) => {
-                let cause = if error.cause == ParallelFailure::Interrupted {
-                    Failure::Interrupted
-                } else {
-                    Failure::WorkerFailures
-                };
-                return Err(LeaderWorkerError {
-                    cause,
-                    plan: Some(plan),
-                    branches: error.branches,
-                });
+        self.run_locked(Start::Plain(input), self.interrupt.token())
+            .await
+    }
+
+    async fn run_locked(
+        &self,
+        start: Start<'_>,
+        mut interrupt: AgentInterruptToken,
+    ) -> Result<LeaderWorkerOutput, LeaderWorkerError> {
+        let (text, plan, selected, mut progress) =
+            self.prepare_round(start, &mut interrupt).await?;
+        let workers = match progress.as_deref_mut() {
+            Some(progress) => {
+                execute_branches(&selected, self.max_concurrency, progress, interrupt.clone()).await
+            }
+            None => {
+                run_branches(&selected, self.max_concurrency, interrupt.clone(), |i| {
+                    Msg::user(&plan.assignments[i].task)
+                })
+                .await
             }
         };
-        match self
+        let branches = workers
+            .map_err(|error| LeaderWorkerError::workers(plan.clone(), error))?
+            .branches;
+        let result = self
             .synthesize(&text, &plan, &branches, &mut interrupt)
-            .await
-        {
+            .await;
+        Self::finish_round(progress.as_deref(), plan, branches, result).await
+    }
+
+    async fn finish_round(
+        progress: Option<&checkpoint::Progress<'_>>,
+        plan: WorkerPlan,
+        branches: Vec<ParallelBranchResult>,
+        mut result: Result<Msg, LeaderWorkerFailure>,
+    ) -> Result<LeaderWorkerOutput, LeaderWorkerError> {
+        if let (Some(progress), Ok(message)) = (progress, &result) {
+            if let Err(cause) = progress.finish(message).await {
+                result = Err(cause);
+            }
+        }
+        match result {
             Ok(message) => Ok(LeaderWorkerOutput {
                 plan,
                 branches,
@@ -222,6 +265,27 @@ impl LeaderWorkerPipeline {
                 branches,
             }),
         }
+    }
+
+    async fn prepare_plan(
+        &self,
+        input: &Msg,
+        interrupt: &mut AgentInterruptToken,
+    ) -> Result<(String, WorkerPlan, Vec<Stage>), LeaderWorkerFailure> {
+        use LeaderWorkerFailure as Failure;
+        let text = input
+            .text_content("\n")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(Failure::EmptyInput)?;
+        let request = self.plan_request(&text)?;
+        let response = self.generate(request, interrupt, Failure::Planning).await?;
+        let plan = self.decode_plan(&response)?;
+        let selected = plan
+            .assignments
+            .iter()
+            .map(|a| self.workers[&a.worker].clone())
+            .collect();
+        Ok((text, plan, selected))
     }
 
     async fn generate(

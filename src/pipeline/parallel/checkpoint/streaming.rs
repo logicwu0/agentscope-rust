@@ -1,12 +1,13 @@
 //! Lazy multiplexing with serialized durable branch-boundary commits.
 
 use super::super::{
-    ParallelBranchOutcome, ParallelBranchResult, ParallelError, ParallelEvent, ParallelEventStream,
+    ParallelBranchOutcome, ParallelBranchResult, ParallelEvent, ParallelEventStream,
     ParallelFailure, ParallelPipeline, ParallelStreamFuture,
     streaming::{BranchItem, branch_stream, failed_stream},
 };
 use super::{
-    ParallelBranchCheckpoint, ParallelRecord, ParallelStore, checkpoint_error, load_record,
+    BranchProgress, ParallelBranchCheckpoint, ParallelRecord, ParallelStore, Progress,
+    checkpoint_error, load_record,
 };
 use crate::{Msg, StateKey, agent::AgentInterruptToken};
 use async_stream::stream;
@@ -90,47 +91,60 @@ fn checkpoint_event_stream<'a>(
     pipeline: &'a ParallelPipeline,
     store: &'a dyn ParallelStore,
     key: StateKey,
-    mut record: ParallelRecord,
+    record: ParallelRecord,
     guard: MutexGuard<'a, ()>,
-    mut interrupt: AgentInterruptToken,
+    interrupt: AgentInterruptToken,
 ) -> ParallelEventStream<'a> {
     Box::pin(stream! {
         let _guard = guard;
-        let ready: Vec<_> = record.checkpoint.branches.iter().enumerate()
+        let mut progress = Progress { store, key, record };
+        let mut events = checkpoint_stream(&pipeline.branches, pipeline.max_concurrency, &mut progress, interrupt);
+        while let Some(event) = events.next().await { yield event; }
+    })
+}
+
+pub(in crate::pipeline) fn checkpoint_stream<'a>(
+    stages: &'a [crate::pipeline::Stage],
+    limit: usize,
+    progress: &'a mut impl BranchProgress,
+    mut interrupt: AgentInterruptToken,
+) -> ParallelEventStream<'a> {
+    Box::pin(stream! {
+        let ready: Vec<_> = progress.checkpoint().branches.iter().enumerate()
             .filter_map(|(index, branch)| matches!(branch, ParallelBranchCheckpoint::Ready).then_some(index))
             .collect();
-        let started: Vec<_> = pipeline.branches.iter().map(|_| AtomicBool::new(false)).collect();
+        let started: Vec<_> = stages.iter().map(|_| AtomicBool::new(false)).collect();
         let mut active = FuturesUnordered::new();
         let mut next = 0;
         let failure = 'run: loop {
             if interrupt.is_interrupted() {
-                break Some(checkpoint_error(Some(&record.checkpoint), ParallelFailure::Interrupted));
+                break Some(checkpoint_error(Some(progress.checkpoint()), ParallelFailure::Interrupted));
             }
-            while next < ready.len() && active.len() < pipeline.max_concurrency {
+            while next < ready.len() && active.len() < limit {
                 if interrupt.is_interrupted() {
-                    break 'run Some(checkpoint_error(Some(&record.checkpoint), ParallelFailure::Interrupted));
+                    break 'run Some(checkpoint_error(Some(progress.checkpoint()), ParallelFailure::Interrupted));
                 }
                 let index = ready[next];
-                if let Err(error) = commit_branch(store, &key, &mut record, index, ParallelBranchCheckpoint::InFlight).await {
+                if let Err(error) = progress.commit(index, ParallelBranchCheckpoint::InFlight).await {
                     break 'run Some(error);
                 }
                 if interrupt.is_interrupted() {
-                    break 'run Some(checkpoint_error(Some(&record.checkpoint), ParallelFailure::Interrupted));
+                    break 'run Some(checkpoint_error(Some(progress.checkpoint()), ParallelFailure::Interrupted));
                 }
-                active.push(branch_stream(index, &pipeline.branches[index], record.checkpoint.input.clone(),
+                active.push(branch_stream(index, &stages[index], progress.input(index),
                     &started[index], interrupt.clone()).into_future());
                 next += 1;
             }
             if active.is_empty() { break None; }
             let selected = tokio::select! {
                 biased;
-                () = interrupt.cancelled() => break Some(checkpoint_error(Some(&record.checkpoint), ParallelFailure::Interrupted)),
+                () = interrupt.cancelled() => break Some(checkpoint_error(Some(progress.checkpoint()), ParallelFailure::Interrupted)),
                 selected = active.next() => selected,
             };
             let Some((item, events)) = selected else { continue; };
             let index = events.index;
             let branch = index + 1;
-            let agent_name = pipeline.branches[index].name.clone();
+            let agent_name = stages[index].name.clone();
             let outcome = match item {
                 Some(BranchItem::Started) => {
                     active.push(events.into_future());
@@ -145,7 +159,7 @@ fn checkpoint_event_stream<'a>(
                 Some(BranchItem::Finished(outcome)) => outcome,
                 None => {
                     if interrupt.is_interrupted() {
-                        break Some(checkpoint_error(Some(&record.checkpoint), ParallelFailure::Interrupted));
+                        break Some(checkpoint_error(Some(progress.checkpoint()), ParallelFailure::Interrupted));
                     }
                     failed_stream()
                 }
@@ -156,7 +170,7 @@ fn checkpoint_event_stream<'a>(
                 ParallelBranchOutcome::Failed(error) => ParallelBranchCheckpoint::Failed(error.clone()),
                 _ => unreachable!("branch stream only returns terminal outcomes"),
             };
-            if let Err(error) = commit_branch(store, &key, &mut record, index, state).await {
+            if let Err(error) = progress.commit(index, state).await {
                 break Some(error);
             }
             yield ParallelEvent::BranchFinished { result: ParallelBranchResult { branch, agent_name, outcome } };
@@ -164,8 +178,8 @@ fn checkpoint_event_stream<'a>(
         // Cancel siblings BEFORE yielding a terminal event, even if the consumer
         // keeps the exhausted stream alive without polling it again.
         drop(active);
-        let result = failure.map_or_else(|| record.checkpoint.finished_result().unwrap_or_else(|| {
-            Err(checkpoint_error(Some(&record.checkpoint), ParallelFailure::UnsafeResume(
+        let result = failure.map_or_else(|| progress.checkpoint().finished_result().unwrap_or_else(|| {
+            Err(checkpoint_error(Some(progress.checkpoint()), ParallelFailure::UnsafeResume(
                 "checkpoint is not structurally complete".into(),
             )))
         }), Err);
@@ -174,27 +188,6 @@ fn checkpoint_event_stream<'a>(
             Err(error) => yield ParallelEvent::Error { error },
         }
     })
-}
-
-async fn commit_branch(
-    store: &dyn ParallelStore,
-    key: &StateKey,
-    record: &mut ParallelRecord,
-    index: usize,
-    state: ParallelBranchCheckpoint,
-) -> Result<(), ParallelError> {
-    let mut checkpoint = record.checkpoint.clone();
-    checkpoint.branches[index] = state;
-    *record = store
-        .save(key.clone(), Some(record.revision), checkpoint)
-        .await
-        .map_err(|error| {
-            checkpoint_error(
-                Some(&record.checkpoint),
-                ParallelFailure::Store(error.to_string()),
-            )
-        })?;
-    Ok(())
 }
 
 #[cfg(test)]

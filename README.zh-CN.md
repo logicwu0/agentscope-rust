@@ -90,6 +90,8 @@ cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
 cargo run --example leader_worker
+cargo run --example leader_worker_stream
+cargo run --example leader_worker_checkpoint
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -904,7 +906,52 @@ Leader 只接收输入中的可见文本。计划必须至少包含一项任务�
 各项任务及成员的可见文本和完整 JSON 答案。最终消息只记录汇总用量。某个成员失败
 不会取消其他成员，但会跳过汇总。错误中保留已观察到的结果，包括待审批检查点。
 原始分支可能含有私密信息，不要直接公开记录。克隆共享运行锁和中断句柄，取消不能
-撤销已有副作用。当前支持非流式单轮委派，不自动重放，也不创建整个流程的检查点。
+撤销已有副作用。普通的 `run` 和 `stream` 均为单轮委派，默认不创建检查点。
+
+### Leader-Worker 流式执行
+
+运行 `cargo run --example leader_worker_stream` 可体验[离线流式示例](examples/leader_worker_stream.rs)。
+调用 `team.stream(input).await?` 后，用 `StreamExt::next` 读取事件。准备阶段只获取与
+`run` 共用的运行锁，已有任务执行时返回 `Busy`。
+
+1. 首次读取时以非流式方式生成结构化计划。`PlanReady` 包含校验通过的完整分工，
+   再次读取时才开始调度成员。
+2. 不同成员的 `WorkerStarted`、`WorkerEvent`、`WorkerFinished` 可交错到达，
+   分支编号按计划顺序从 1 开始。内部 Agent 事件可能包含思考和工具数据，请选择性展示。
+3. 所有成员成功后先收到 `SynthesisStarted`，随后通过 `SynthesisDelta` 获取 Leader 的
+   正文片段。Leader 模型还需支持流式输出。片段仅供预览，只有顶层 `Finished` 包含
+   校验通过的最终答复；顶层 `Error` 会保留已观察到的成员结果。
+
+发送终态事件前或丢弃流时释放运行锁。丢弃流会停止本地轮询；要获取中断时的执行状态，
+请调用 `team.interrupt_handle().interrupt()` 并继续读取到终态。两种方式都不会回滚外部副作用。
+
+### Leader-Worker 检查点恢复
+
+运行 `cargo run --example leader_worker_checkpoint`，查看[离线示例](examples/leader_worker_checkpoint.rs)
+如何在第一名成员的流式结果保存后暂停，再用普通调用恢复。进程内实验可用
+`InMemoryLeaderWorkerStore`，重启后恢复请用 [SQLite 插件](plugins/agentscope-state-sqlite/README.md)。
+
+| 操作 | 非流式 | 流式 |
+| --- | --- | --- |
+| 使用新键启动 | `run_checkpointed(&store, key, input)` | `stream_checkpointed(&store, key, input)` |
+| 继续已有任务 | `resume_checkpointed(&store, key)` | `resume_checkpointed_stream(&store, key)` |
+
+分工计划校验通过后、成员执行前才首次写入记录。在此之前取消可能没有检查点。
+恢复时复用原计划，只调度 `Ready` 的成员。Leader 模型名、成员名单及描述需保持一致，
+可以更换并发数或切换流式模式。同一个键请只运行一个实例；版本检查保护写入，
+不保证模型只调用一次。
+
+- `PlanReady`、`WorkerFinished` 和顶层 `Finished` 表示相应进度已经保存。
+  成员内部事件和汇总片段不代表写入成功。汇总中断后会用已保存的答案重新汇总。
+  已完成的流程通过 `store.load(&key).await?` 读取记录后调用
+  `record.checkpoint.finished_output()`，无需恢复。
+- 只要存在 `InFlight` 就会阻止恢复，即使成员可能尚未启动。失败的成员不会自动重试。
+  请先核对成员状态和外部副作用，再对执行中、失败或回复不可用的成员调用
+  `team.reconcile_checkpointed(&store, key, revision, branch, reply).await?`，
+  补录以该成员命名的助手回复。`branch` 按计划从 1 编号。每次补录或写入结果不确定时，
+  请重新读取记录后再继续。
+- 记录包含任务和原始回复，请保护存储并为各成员单独配置持久化会话。
+  流程恢复不会代替成员恢复记忆、批准工具或回滚副作用。
 
 ## 路线图 / TODO
 
@@ -1005,7 +1052,8 @@ Leader 只接收输入中的可见文本。计划必须至少包含一项任务�
 - [x] 模型自动选路流式执行、共享中断与原始事件转发
 - [ ] 自动选路检查点/恢复
 - [x] Leader-Worker 规划、有并发上限的任务委派与汇总
-- [ ] Leader-Worker 流式事件和检查点恢复
+- [x] Leader-Worker 成员进度事件与流式汇总
+- [x] Leader-Worker 检查点恢复、SQLite 持久化及显式结果核对
 
 ### 存储插件
 

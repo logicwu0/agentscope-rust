@@ -69,87 +69,105 @@ impl ParallelPipeline {
                 cause: ParallelFailure::Busy,
                 branches: Vec::new(),
             })?;
-            let interrupt = self.interrupt.token();
+            let mut events = stream_branches(
+                &self.branches,
+                self.max_concurrency,
+                self.interrupt.token(),
+                move |_| input.clone(),
+            );
             Ok(Box::pin(stream! {
                 let _guard = guard;
-                let started: Vec<_> = self.branches.iter().map(|_| AtomicBool::new(false)).collect();
-                let mut branches: Vec<_> = self.branches.iter().enumerate().map(|(index, stage)| {
-                    ParallelBranchResult {
-                        branch: index + 1,
-                        agent_name: stage.name.clone(),
-                        outcome: ParallelBranchOutcome::NotStarted,
-                    }
-                }).collect();
-                let mut interrupt = interrupt;
-                let mut active = FuturesUnordered::new();
-                let mut next = 0;
-                let interrupted = loop {
-                    if interrupt.is_interrupted() { break true; }
-                    while next < self.branches.len() && active.len() < self.max_concurrency {
-                        active.push(branch_stream(
-                            next, &self.branches[next], input.clone(), &started[next], interrupt.clone(),
-                        ).into_future());
-                        next += 1;
-                    }
-                    if active.is_empty() { break false; }
-                    let selected = tokio::select! {
-                        biased;
-                        () = interrupt.cancelled() => break true,
-                        selected = active.next() => selected,
-                    };
-                    let Some((item, events)) = selected else { continue; };
-                    let index = events.index;
-                    let branch = branches[index].branch;
-                    let agent_name = branches[index].agent_name.clone();
-                    match item {
-                        Some(BranchItem::Started) => {
-                            active.push(events.into_future());
-                            yield ParallelEvent::BranchStarted { branch, agent_name };
-                        }
-                        Some(BranchItem::Agent(event)) => {
-                            // Record terminal observations BEFORE yielding, so
-                            // an interrupt before BranchFinished retains them.
-                            if let Some(outcome) = terminal_outcome(&event) {
-                                branches[index].outcome = outcome;
-                            }
-                            active.push(events.into_future());
-                            yield ParallelEvent::Agent { branch, agent_name, event };
-                        }
-                        Some(BranchItem::Finished(outcome)) => {
-                            branches[index].outcome = outcome;
-                            drop(events);
-                            yield ParallelEvent::BranchFinished { result: branches[index].clone() };
-                        }
-                        None => {
-                            drop(events);
-                            if interrupt.is_interrupted() { break true; }
-                            branches[index].outcome = failed_stream();
-                            yield ParallelEvent::BranchFinished { result: branches[index].clone() };
-                        }
-                    }
-                };
-                drop(active);
-                if interrupted {
-                    for (branch, started) in branches.iter_mut().zip(&started) {
-                        if matches!(branch.outcome, ParallelBranchOutcome::NotStarted)
-                            && started.load(Ordering::Relaxed)
-                        {
-                            branch.outcome = ParallelBranchOutcome::Interrupted;
-                        }
-                    }
-                    yield ParallelEvent::Error { error: ParallelError {
-                        cause: ParallelFailure::Interrupted, branches,
-                    } };
-                } else if branches.iter().any(|branch| matches!(branch.outcome, ParallelBranchOutcome::Failed(_))) {
-                    yield ParallelEvent::Error { error: ParallelError {
-                        cause: ParallelFailure::AgentFailures, branches,
-                    } };
-                } else {
-                    yield ParallelEvent::Finished { output: ParallelOutput { branches } };
+                while let Some(event) = events.next().await {
+                    yield event;
                 }
             }) as ParallelEventStream<'_>)
         })
     }
+}
+
+pub(in crate::pipeline) fn stream_branches<'a>(
+    stages: &'a [Stage],
+    max_concurrency: usize,
+    interrupt: AgentInterruptToken,
+    input: impl Fn(usize) -> Msg + Send + 'a,
+) -> ParallelEventStream<'a> {
+    Box::pin(stream! {
+        let started: Vec<_> = stages.iter().map(|_| AtomicBool::new(false)).collect();
+        let mut branches: Vec<_> = stages.iter().enumerate().map(|(index, stage)| {
+            ParallelBranchResult {
+                branch: index + 1,
+                agent_name: stage.name.clone(),
+                outcome: ParallelBranchOutcome::NotStarted,
+            }
+        }).collect();
+        let mut interrupt = interrupt;
+        let mut active = FuturesUnordered::new();
+        let mut next = 0;
+        let interrupted = loop {
+            if interrupt.is_interrupted() { break true; }
+            while next < stages.len() && active.len() < max_concurrency {
+                active.push(branch_stream(
+                    next, &stages[next], input(next), &started[next], interrupt.clone(),
+                ).into_future());
+                next += 1;
+            }
+            if active.is_empty() { break false; }
+            let selected = tokio::select! {
+                biased;
+                () = interrupt.cancelled() => break true,
+                selected = active.next() => selected,
+            };
+            let Some((item, events)) = selected else { continue; };
+            let index = events.index;
+            let branch = branches[index].branch;
+            let agent_name = branches[index].agent_name.clone();
+            match item {
+                Some(BranchItem::Started) => {
+                    active.push(events.into_future());
+                    yield ParallelEvent::BranchStarted { branch, agent_name };
+                }
+                Some(BranchItem::Agent(event)) => {
+                    // Record terminal observations BEFORE yielding, so
+                    // an interrupt before BranchFinished retains them.
+                    if let Some(outcome) = terminal_outcome(&event) {
+                        branches[index].outcome = outcome;
+                    }
+                    active.push(events.into_future());
+                    yield ParallelEvent::Agent { branch, agent_name, event };
+                }
+                Some(BranchItem::Finished(outcome)) => {
+                    branches[index].outcome = outcome;
+                    drop(events);
+                    yield ParallelEvent::BranchFinished { result: branches[index].clone() };
+                }
+                None => {
+                    drop(events);
+                    if interrupt.is_interrupted() { break true; }
+                    branches[index].outcome = failed_stream();
+                    yield ParallelEvent::BranchFinished { result: branches[index].clone() };
+                }
+            }
+        };
+        drop(active);
+        if interrupted {
+            for (branch, started) in branches.iter_mut().zip(&started) {
+                if matches!(branch.outcome, ParallelBranchOutcome::NotStarted)
+                    && started.load(Ordering::Relaxed)
+                {
+                    branch.outcome = ParallelBranchOutcome::Interrupted;
+                }
+            }
+            yield ParallelEvent::Error { error: ParallelError {
+                cause: ParallelFailure::Interrupted, branches,
+            } };
+        } else if branches.iter().any(|branch| matches!(branch.outcome, ParallelBranchOutcome::Failed(_))) {
+            yield ParallelEvent::Error { error: ParallelError {
+                cause: ParallelFailure::AgentFailures, branches,
+            } };
+        } else {
+            yield ParallelEvent::Finished { output: ParallelOutput { branches } };
+        }
+    })
 }
 
 pub(super) fn branch_stream<'a>(

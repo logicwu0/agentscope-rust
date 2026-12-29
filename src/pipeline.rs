@@ -15,8 +15,10 @@ pub use checkpoint::{
 pub use error::{PipelineConfigError, PipelineError, PipelineFailure};
 pub use event::PipelineEvent;
 pub use leader_worker::{
-    LeaderWorkerError, LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline,
-    WorkerAssignment, WorkerPlan,
+    InMemoryLeaderWorkerStore, LEADER_WORKER_CHECKPOINT_VERSION, LeaderWorkerCheckpoint,
+    LeaderWorkerError, LeaderWorkerEvent, LeaderWorkerEventStream, LeaderWorkerFailure,
+    LeaderWorkerOutput, LeaderWorkerPipeline, LeaderWorkerRecord, LeaderWorkerStore,
+    LeaderWorkerStreamFuture, WorkerAssignment, WorkerPlan,
 };
 pub use parallel::{
     InMemoryParallelStore, PARALLEL_CHECKPOINT_VERSION, ParallelBranchCheckpoint,

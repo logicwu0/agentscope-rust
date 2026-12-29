@@ -3,6 +3,8 @@
 mod execution;
 mod reconciliation;
 mod streaming;
+pub(in crate::pipeline) use execution::execute_branches;
+pub(in crate::pipeline) use streaming::checkpoint_stream;
 
 use super::{
     ParallelBranchOutcome, ParallelBranchResult, ParallelError, ParallelFailure, ParallelOutput,
@@ -79,7 +81,7 @@ impl ParallelCheckpoint {
         )
     }
 
-    fn valid_structure(&self) -> bool {
+    pub(in crate::pipeline) fn valid_structure(&self) -> bool {
         let names: BTreeSet<_> = self.agent_names.iter().collect();
         self.version == PARALLEL_CHECKPOINT_VERSION
             && !self.agent_names.is_empty()
@@ -88,7 +90,7 @@ impl ParallelCheckpoint {
             && self.agent_names.iter().all(|name| !name.trim().is_empty())
     }
 
-    fn branch_results(&self) -> Vec<ParallelBranchResult> {
+    pub(in crate::pipeline) fn branch_results(&self) -> Vec<ParallelBranchResult> {
         self.agent_names
             .iter()
             .zip(&self.branches)
@@ -268,13 +270,61 @@ async fn load_record(
         })
 }
 
-fn checkpoint_error(
+pub(in crate::pipeline) fn checkpoint_error(
     checkpoint: Option<&ParallelCheckpoint>,
     cause: ParallelFailure,
 ) -> ParallelError {
     ParallelError {
         cause,
         branches: checkpoint.map_or_else(Vec::new, ParallelCheckpoint::branch_results),
+    }
+}
+
+/// The two schedulers share one writer. A leader run persists the plan and
+/// branch states together instead of coordinating two independent stores.
+pub(in crate::pipeline) trait BranchProgress: Send {
+    fn checkpoint(&self) -> &ParallelCheckpoint;
+    fn input(&self, index: usize) -> Msg;
+    fn commit(
+        &mut self,
+        index: usize,
+        state: ParallelBranchCheckpoint,
+    ) -> impl Future<Output = Result<(), ParallelError>> + Send;
+}
+
+struct Progress<'a> {
+    store: &'a dyn ParallelStore,
+    key: StateKey,
+    record: ParallelRecord,
+}
+
+impl BranchProgress for Progress<'_> {
+    fn checkpoint(&self) -> &ParallelCheckpoint {
+        &self.record.checkpoint
+    }
+
+    fn input(&self, _: usize) -> Msg {
+        self.record.checkpoint.input.clone()
+    }
+
+    async fn commit(
+        &mut self,
+        index: usize,
+        state: ParallelBranchCheckpoint,
+    ) -> Result<(), ParallelError> {
+        let mut checkpoint = self.record.checkpoint.clone();
+        checkpoint.branches[index] = state;
+        self.record = self
+            .store
+            .save(self.key.clone(), Some(self.record.revision), checkpoint)
+            .await
+            .map_err(|error| {
+                checkpoint_error(
+                    Some(&self.record.checkpoint),
+                    ParallelFailure::Store(error.to_string()),
+                )
+            })?;
+        Ok(())
     }
 }
 

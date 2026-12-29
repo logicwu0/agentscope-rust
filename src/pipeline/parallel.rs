@@ -1,6 +1,9 @@
 //! Bounded fan-out with ordered branch outcomes and cooperative interruption.
 
 mod checkpoint;
+pub(super) use checkpoint::{
+    BranchProgress, checkpoint_error, checkpoint_stream, execute_branches,
+};
 mod event;
 mod streaming;
 
@@ -9,6 +12,7 @@ pub use checkpoint::{
     ParallelCheckpoint, ParallelRecord, ParallelStore,
 };
 pub use event::ParallelEvent;
+pub(super) use streaming::stream_branches;
 pub use streaming::{ParallelEventStream, ParallelStreamFuture};
 
 use super::{PipelineConfigError, Stage, stages};
