@@ -2,7 +2,8 @@
 
 This optional workspace plugin provides `SQLiteStateStore` for agent snapshots,
 `SQLitePipelineStore` for sequential progress, `SQLiteParallelStore` for parallel
-branch progress, `SQLiteLeaderWorkerStore` for planned delegation, and
+branch progress, `SQLiteLeaderWorkerStore` for single-round delegation,
+`SQLiteDelegationStore` for multi-round collaboration, and
 `SQLiteRoutedStore` for explicit routed progress. Each uses
 independent tables and schema metadata, so they can share a database and even a
 `StateKey` without overwriting each other. Separate agents still need distinct
@@ -23,7 +24,14 @@ let output = team.run_checkpointed(&store, key.clone(), input).await?;
 let record = store.load(&key).await?;
 ```
 
-See [recovery rules](../../README.md#leader-worker-checkpoint-recovery) /
+For multiple rounds, use `SQLiteDelegationStore::open(path).await?` with
+`run_rounds_checkpointed` or `stream_rounds_checkpointed`. The separate
+`agentscope_delegation_checkpoints` table stores the round budget, policy ID,
+completed rounds, pending plan, worker states, stop decision and final answer
+in one revisioned row. Reopen the database with the same policy, model name
+and catalog. See [multi-round recovery](../../README.md#multi-round-streaming-and-recovery).
+
+See [single-round recovery rules](../../README.md#leader-worker-checkpoint-recovery) /
 [检查点恢复说明](../../README.zh-CN.md#leader-worker-检查点恢复).
 
 ```rust

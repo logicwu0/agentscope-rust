@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 mod checkpoint;
 mod delegation;
+mod rounds;
 mod streaming;
 
 fn worker(name: &str, model: Arc<MockChatModel>) -> Arc<dyn Agent> {

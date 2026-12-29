@@ -12,8 +12,10 @@ pub mod pipeline;
 pub mod tool;
 
 pub use pipeline::{
-    DelegationContext, DelegationDecision, DelegationError, DelegationFuture, DelegationOutput,
-    DelegationPolicy, DelegationRound, DelegationStop, InMemoryLeaderWorkerStore,
+    DELEGATION_CHECKPOINT_VERSION, DelegationCheckpoint, DelegationContext, DelegationDecision,
+    DelegationError, DelegationEvent, DelegationEventStream, DelegationFuture, DelegationOutput,
+    DelegationPolicy, DelegationRecord, DelegationRound, DelegationStop, DelegationStore,
+    DelegationStreamFuture, InMemoryDelegationStore, InMemoryLeaderWorkerStore,
     InMemoryParallelStore, InMemoryPipelineStore, InMemoryRoutedStore,
     LEADER_WORKER_CHECKPOINT_VERSION, LeaderWorkerCheckpoint, LeaderWorkerError, LeaderWorkerEvent,
     LeaderWorkerEventStream, LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline,
@@ -22,7 +24,7 @@ pub use pipeline::{
     ParallelBranchCheckpoint, ParallelBranchOutcome, ParallelBranchResult, ParallelCheckpoint,
     ParallelError, ParallelEvent, ParallelEventStream, ParallelFailure, ParallelFuture,
     ParallelOutput, ParallelPipeline, ParallelRecord, ParallelStore, ParallelStreamFuture,
-    PipelineCheckpoint, PipelineCheckpointStatus, PipelineConfigError, PipelineError,
+    PendingRound, PipelineCheckpoint, PipelineCheckpointStatus, PipelineConfigError, PipelineError,
     PipelineEvent, PipelineEventStream, PipelineFailure, PipelineFuture, PipelineOutput,
     PipelineRecord, PipelineStep, PipelineStore, PipelineStoreError, PipelineStoreFuture,
     PipelineStreamFuture, ROUTED_CHECKPOINT_VERSION, RouteSelection, RouteSelectionError,

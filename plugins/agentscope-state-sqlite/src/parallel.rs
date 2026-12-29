@@ -1,8 +1,9 @@
 //! Independent `SQLite` tables for revisioned parallel and leader-worker checkpoints.
 
 use agentscope::{
-    LeaderWorkerCheckpoint, LeaderWorkerRecord, LeaderWorkerStore, ParallelCheckpoint,
-    ParallelRecord, ParallelStore, PipelineStoreError, PipelineStoreFuture, StateKey,
+    DelegationCheckpoint, DelegationRecord, DelegationStore, LeaderWorkerCheckpoint,
+    LeaderWorkerRecord, LeaderWorkerStore, ParallelCheckpoint, ParallelRecord, ParallelStore,
+    PipelineStoreError, PipelineStoreFuture, StateKey,
 };
 use std::{path::Path, time::Duration};
 use tokio_rusqlite::{
@@ -10,7 +11,7 @@ use tokio_rusqlite::{
     rusqlite::{self, OptionalExtension, TransactionBehavior},
 };
 
-// Generate the same transactional implementation for two independent, fixed tables.
+// Generate the same transactional implementation for independent, fixed tables.
 // Only literal namespaces are used in SQL; user/session keys remain bound parameters.
 macro_rules! checkpoint_store {
     ($store:ident, $contract:ident, $record:ident, $checkpoint:ident, $namespace:literal) => {
@@ -170,6 +171,14 @@ checkpoint_store!(
     LeaderWorkerRecord,
     LeaderWorkerCheckpoint,
     "leader_worker"
+);
+
+checkpoint_store!(
+    SQLiteDelegationStore,
+    DelegationStore,
+    DelegationRecord,
+    DelegationCheckpoint,
+    "delegation"
 );
 
 fn positive_revision(revision: i64, namespace: &str) -> Result<u64, PipelineStoreError> {

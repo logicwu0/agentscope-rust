@@ -93,6 +93,7 @@ cargo run --example leader_worker
 cargo run --example leader_worker_stream
 cargo run --example leader_worker_checkpoint
 cargo run --example leader_worker_rounds
+cargo run --example leader_worker_rounds_checkpoint
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -980,7 +981,35 @@ println!("{:?}: {:?}", result.stop, result.message.text_content(""));
 每轮先校验完整计划，再按并发上限执行。同一成员每轮最多分配一次，后续轮次可以再次参与。
 策略返回 `Finish` 或达到轮数上限（必须为正数）后，Leader 会根据全部报告汇总一次；
 达到上限时不会再调用策略。出错时立即停止后续轮次，不自动重试。成功和失败结果的
-`rounds` 都保留原始分支结果，请注意保护隐私。流式执行和检查点恢复目前仅支持单轮。
+`rounds` 都保留原始分支结果，请注意保护隐私。
+
+### 多轮流式执行与检查点恢复
+
+运行 `cargo run --example leader_worker_rounds_checkpoint`，查看[离线示例](examples/leader_worker_rounds_checkpoint.rs)
+如何在第一轮结束后暂停，恢复时直接进入审稿环节。进程内使用 `InMemoryDelegationStore`，
+重启后恢复请使用 [SQLite 插件](plugins/agentscope-state-sqlite/README.md)的
+`SQLiteDelegationStore`。多轮记录与单轮记录独立保存。
+
+| 操作 | 非流式 | 流式 |
+| --- | --- | --- |
+| 不存储 | `run_rounds(input, policy, limit)` | `stream_rounds(input, policy, limit)` |
+| 使用新键启动 | `run_rounds_checkpointed(&store, key, input, policy, limit)` | `stream_rounds_checkpointed(&store, key, input, policy, limit)` |
+| 继续已有任务 | `resume_rounds_checkpointed(&store, key, policy)` | `resume_rounds_checkpointed_stream(&store, key, policy)` |
+
+等待流创建后，使用 `StreamExt::next` 读取事件。每轮先收到 `PlanReady`，随后各成员的
+`WorkerStarted`、`WorkerEvent` 和 `WorkerFinished` 可交错出现。成功后收到
+`RoundFinished`。轮次和分支都从 1 编号。`SynthesisStarted` 携带停止原因，
+`SynthesisDelta` 是临时片段。只有顶层 `Finished` 或 `Error` 表示结束。原始事件可能包含隐私信息。
+
+- 使用检查点时，首个有效计划创建记录。分工、成员结果、整轮完成、停止决定和最终答复均先写入再通知。
+  恢复时会再次通知未完成轮次的计划，但只派发 `Ready` 成员。汇总中断后复用报告和已保存的
+  停止决定，重新生成汇总。已完成的任务用 `record.checkpoint.finished_output()` 读取。
+- 恢复时保持 Leader 模型名、成员目录和策略标识一致。沿用原轮数上限，可以切换流式模式和并发数。
+  自定义策略需实现 `checkpoint_id()`，返回稳定的版本及配置标识，并允许根据已保存的上下文再次决策。
+  流程不恢复策略内部状态或成员记忆。同一键只运行一个实例，版本检查不保证模型只调用一次。
+- 执行中、失败或回复不可用的成员会阻止恢复。先核对成员状态及外部副作用，再调用
+  `team.reconcile_rounds_checkpointed(&store, key, policy, revision, branch, reply).await?`
+  补录当前轮次的结果。每次补录或写入结果不确定时，重新读取记录和版本号。
 
 ## 路线图 / TODO
 
@@ -1084,6 +1113,7 @@ println!("{:?}: {:?}", result.stop, result.message.text_content(""));
 - [x] Leader-Worker 成员进度事件与流式汇总
 - [x] Leader-Worker 检查点恢复、SQLite 持久化及显式结果核对
 - [x] Leader-Worker 多轮协作与可替换的分工策略
+- [x] 多轮流式事件、检查点恢复和 SQLite 持久化
 
 ### 存储插件
 

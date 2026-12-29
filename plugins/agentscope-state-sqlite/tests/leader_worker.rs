@@ -1,10 +1,12 @@
 use agentscope::{
-    Agent, ChatEvent, ChatResponse, ContentBlock, FinishReason, LeaderWorkerEvent,
-    LeaderWorkerFailure, LeaderWorkerPipeline, LeaderWorkerStore, MockChatModel, Msg,
-    ParallelBranchCheckpoint, ParallelStore, ReActAgent, StateKey, StructuredOutputBlock,
-    ToolExecutor, ToolRegistry,
+    Agent, ChatEvent, ChatResponse, ContentBlock, DelegationEvent, DelegationStore, FinishReason,
+    LeaderWorkerEvent, LeaderWorkerFailure, LeaderWorkerPipeline, LeaderWorkerStore, MockChatModel,
+    ModelDelegationPolicy, Msg, ParallelBranchCheckpoint, ParallelStore, ReActAgent, StateKey,
+    StructuredOutputBlock, ToolExecutor, ToolRegistry,
 };
-use agentscope_state_sqlite::{SQLiteLeaderWorkerStore, SQLiteParallelStore};
+use agentscope_state_sqlite::{
+    SQLiteDelegationStore, SQLiteLeaderWorkerStore, SQLiteParallelStore,
+};
 use futures_util::StreamExt;
 use serde_json::json;
 use std::sync::Arc;
@@ -127,4 +129,100 @@ async fn reopened_database_reuses_streamed_worker_and_plan_for_non_streaming_res
     ));
     let parallel = SQLiteParallelStore::open(&path).await.unwrap();
     assert!(parallel.load(&key).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reopen_mid_round_and_resume_only_ready_work_with_prior_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multi.db");
+    let key = StateKey::new("user", "rounds").unwrap();
+    let policy = &ModelDelegationPolicy;
+    let plan = |assignments| {
+        ChatResponse::completed([StructuredOutputBlock::complete(
+            json!({}),
+            json!({"assignments":assignments}),
+        )
+        .unwrap()
+        .into()])
+    };
+    let stream = |text: &str| {
+        [
+            Ok(ChatEvent::TextDelta {
+                block_id: "t".into(),
+                delta: text.into(),
+            }),
+            Ok(ChatEvent::Finished {
+                reason: FinishReason::Completed,
+            }),
+        ]
+    };
+    let unused = Arc::new(MockChatModel::new("unused"));
+    {
+        let store = SQLiteDelegationStore::open(&path).await.unwrap();
+        let leader = Arc::new(
+            MockChatModel::new("leader")
+                .with_response(plan(json!([{"worker":"first","task":"draft"}])))
+                .with_response(plan(json!([
+                    {"worker":"first","task":"revise"},
+                    {"worker":"second","task":"check revision"}
+                ]))),
+        );
+        let first = Arc::new(
+            MockChatModel::new("one")
+                .with_stream(stream("initial draft"))
+                .with_stream(stream("updated draft")),
+        );
+        let pipeline = team(leader, first, unused.clone(), 1);
+        let mut events = pipeline
+            .stream_rounds_checkpointed(&store, key.clone(), Msg::user("notice"), policy, 2)
+            .await
+            .unwrap();
+        while !matches!(
+            events.next().await.unwrap(),
+            DelegationEvent::WorkerFinished { round: 2, .. }
+        ) {}
+    }
+    let store = SQLiteDelegationStore::open(&path).await.unwrap();
+    let old = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(old.checkpoint.rounds.len(), 1);
+    assert!(matches!(
+        &old.checkpoint.pending.as_ref().unwrap().workers.branches[..],
+        [
+            ParallelBranchCheckpoint::Completed(_),
+            ParallelBranchCheckpoint::Ready
+        ]
+    ));
+    let leader = Arc::new(
+        MockChatModel::new("leader")
+            .with_response(ChatResponse::completed([ContentBlock::from("published")])),
+    );
+    let second = Arc::new(
+        MockChatModel::new("two")
+            .with_response(ChatResponse::completed([ContentBlock::from("verified")])),
+    );
+    let pipeline = team(leader.clone(), unused.clone(), second.clone(), 2);
+    let result = pipeline
+        .resume_rounds_checkpointed(&store, key.clone(), policy)
+        .await
+        .unwrap();
+    assert!(unused.recorded_requests().is_empty());
+    assert_eq!(second.recorded_requests().len(), 1);
+    assert_eq!(leader.recorded_requests().len(), 1);
+    let request = leader.recorded_requests()[0].messages[1]
+        .text_content("")
+        .unwrap();
+    for answer in ["initial draft", "updated draft", "verified"] {
+        assert!(request.contains(answer));
+    }
+    let reopened = SQLiteDelegationStore::open(&path).await.unwrap();
+    let record = reopened.load(&key).await.unwrap().unwrap();
+    assert_eq!(record.checkpoint.finished_output(), Some(result));
+    assert!(
+        reopened
+            .save(key.clone(), Some(old.revision), old.checkpoint)
+            .await
+            .is_err()
+    );
+    let single = SQLiteLeaderWorkerStore::open(&path).await.unwrap();
+    assert!(single.load(&key).await.unwrap().is_none());
 }

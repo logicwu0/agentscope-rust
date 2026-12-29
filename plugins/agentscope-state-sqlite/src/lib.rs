@@ -3,7 +3,7 @@
 mod parallel;
 mod pipeline;
 mod routed;
-pub use parallel::{SQLiteLeaderWorkerStore, SQLiteParallelStore};
+pub use parallel::{SQLiteDelegationStore, SQLiteLeaderWorkerStore, SQLiteParallelStore};
 pub use pipeline::SQLitePipelineStore;
 pub use routed::SQLiteRoutedStore;
 

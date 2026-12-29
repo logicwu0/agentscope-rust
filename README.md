@@ -110,6 +110,7 @@ cargo run --example leader_worker
 cargo run --example leader_worker_stream
 cargo run --example leader_worker_checkpoint
 cargo run --example leader_worker_rounds
+cargo run --example leader_worker_rounds_checkpoint
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -1210,8 +1211,41 @@ Each round validates its entire plan before dispatch. A worker can appear once
 per round and return in later rounds. On `Finish` or reaching the positive round
 limit, the leader synthesizes all reports once. At the limit the pipeline skips
 the next decision. Errors stop the run without retry. Both success and error
-retain raw branch results in `rounds`; protect these as private data. Streaming
-and checkpoint recovery are currently single-round only.
+retain raw branch results in `rounds`; protect these as private data.
+
+### Multi-round streaming and recovery
+
+Run `cargo run --example leader_worker_rounds_checkpoint` to [pause after the
+first round and resume with a reviewer](examples/leader_worker_rounds_checkpoint.rs).
+Use `InMemoryDelegationStore` locally or the [SQLite plugin's](plugins/agentscope-state-sqlite/README.md)
+`SQLiteDelegationStore` across restarts. Single-round records are separate.
+
+| Operation | Non-streaming | Streaming |
+| --- | --- | --- |
+| No storage | `run_rounds(input, policy, limit)` | `stream_rounds(input, policy, limit)` |
+| New key | `run_rounds_checkpointed(&store, key, input, policy, limit)` | `stream_rounds_checkpointed(&store, key, input, policy, limit)` |
+| Continue | `resume_rounds_checkpointed(&store, key, policy)` | `resume_rounds_checkpointed_stream(&store, key, policy)` |
+
+Await the stream, then poll with `StreamExt::next`. Each validated `PlanReady`
+is followed by interleaved `WorkerStarted`, `WorkerEvent`, `WorkerFinished`
+events and a `RoundFinished` on success. Round and branch numbers start at 1.
+`SynthesisStarted` includes the stop reason; `SynthesisDelta` is provisional.
+Only top-level `Finished` or `Error` ends the run. Treat raw events as private.
+
+- With storage, the first plan creates the record. Plan, worker outcome, round,
+  stop and final answer events follow their writes. A resumed pending plan is
+  announced again, but only `Ready` workers run. Interrupted synthesis restarts
+  using saved reports and the committed stop decision. For finished runs read
+  `record.checkpoint.finished_output()` instead of resuming.
+- Keep the leader model name, catalog and policy ID unchanged. The saved limit
+  applies; streaming mode and concurrency may change. Custom policies must
+  implement `checkpoint_id()` with a stable version/configuration ID and be
+  safe to call again from saved context. Policy internals and agent memory are
+  not restored. Use one runner per key; revisions do not guarantee exactly-once calls.
+- In-flight, failed or unusable replies block resume. Verify worker state and
+  external effects, then call `team.reconcile_rounds_checkpointed(&store, key,
+  policy, revision, branch, reply).await?` for the pending plan. Reload the
+  revision after each correction or uncertain write.
 
 ## Roadmap / TODO
 
@@ -1316,6 +1350,7 @@ after they have been exercised by working examples.
 - [x] Leader-Worker streams with worker progress and incremental synthesis
 - [x] Leader-Worker checkpointed recovery, SQLite persistence and explicit reconciliation
 - [x] Multi-round Leader-Worker collaboration with pluggable delegation policies
+- [x] Multi-round events, checkpoint recovery and SQLite persistence
 
 ### Storage Plugins
 

@@ -61,7 +61,7 @@ pub type LeaderWorkerStreamFuture<'a> = Pin<
     Box<dyn Future<Output = Result<LeaderWorkerEventStream<'a>, LeaderWorkerError>> + Send + 'a>,
 >;
 
-enum Synthesis {
+pub(super) enum Synthesis {
     Delta { block_id: String, delta: String },
     Final(Msg),
 }
@@ -161,7 +161,7 @@ impl LeaderWorkerPipeline {
         })
     }
 
-    fn stream_synthesis(
+    pub(super) fn stream_synthesis(
         &self,
         request: ChatRequest,
         mut interrupt: AgentInterruptToken,

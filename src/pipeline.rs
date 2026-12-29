@@ -15,12 +15,14 @@ pub use checkpoint::{
 pub use error::{PipelineConfigError, PipelineError, PipelineFailure};
 pub use event::PipelineEvent;
 pub use leader_worker::{
-    DelegationContext, DelegationDecision, DelegationError, DelegationFuture, DelegationOutput,
-    DelegationPolicy, DelegationRound, DelegationStop, InMemoryLeaderWorkerStore,
+    DELEGATION_CHECKPOINT_VERSION, DelegationCheckpoint, DelegationContext, DelegationDecision,
+    DelegationError, DelegationEvent, DelegationEventStream, DelegationFuture, DelegationOutput,
+    DelegationPolicy, DelegationRecord, DelegationRound, DelegationStop, DelegationStore,
+    DelegationStreamFuture, InMemoryDelegationStore, InMemoryLeaderWorkerStore,
     LEADER_WORKER_CHECKPOINT_VERSION, LeaderWorkerCheckpoint, LeaderWorkerError, LeaderWorkerEvent,
     LeaderWorkerEventStream, LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline,
     LeaderWorkerRecord, LeaderWorkerStore, LeaderWorkerStreamFuture, ModelDelegationPolicy,
-    WorkerAssignment, WorkerPlan, WorkerReport,
+    PendingRound, WorkerAssignment, WorkerPlan, WorkerReport,
 };
 pub use parallel::{
     InMemoryParallelStore, PARALLEL_CHECKPOINT_VERSION, ParallelBranchCheckpoint,

@@ -1,6 +1,14 @@
 //! Policy-driven delegation. Only visible reports cross round boundaries.
 
-use super::{LeaderWorkerFailure as Failure, LeaderWorkerPipeline, WorkerPlan, run_branches};
+mod api;
+mod checkpoint;
+mod execution;
+mod store;
+pub use checkpoint::{DELEGATION_CHECKPOINT_VERSION, DelegationCheckpoint, PendingRound};
+pub use execution::{DelegationEvent, DelegationEventStream, DelegationStreamFuture};
+pub use store::{DelegationRecord, DelegationStore, InMemoryDelegationStore};
+
+use super::{LeaderWorkerFailure as Failure, LeaderWorkerPipeline, WorkerPlan};
 use crate::{ChatModel, Msg, ParallelBranchResult, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -41,6 +49,13 @@ pub type DelegationFuture<'a> =
 /// allowlist, concurrency, cancellation and round limit for every policy.
 /// The future may be dropped on interruption. Use [`Failure::Policy`] for custom errors.
 pub trait DelegationPolicy: Send + Sync {
+    /// Opt into recovery with a stable ID covering the algorithm version and
+    /// configuration. Decisions must be reproducible from context and safe to
+    /// repeat until committed. The pipeline does not snapshot policy internals.
+    fn checkpoint_id(&self) -> Option<&str> {
+        None
+    }
+
     fn decide<'a>(&'a self, context: DelegationContext<'a>) -> DelegationFuture<'a>;
 }
 
@@ -50,6 +65,10 @@ pub trait DelegationPolicy: Send + Sync {
 pub struct ModelDelegationPolicy;
 
 impl DelegationPolicy for ModelDelegationPolicy {
+    fn checkpoint_id(&self) -> Option<&str> {
+        Some("agentscope/model-delegation/v1")
+    }
+
     fn decide<'a>(&'a self, ctx: DelegationContext<'a>) -> DelegationFuture<'a> {
         Box::pin(async move {
             let follow_up = !ctx.reports.is_empty();
@@ -125,103 +144,12 @@ impl std::error::Error for DelegationError {
     }
 }
 
-impl LeaderWorkerPipeline {
-    /// Run up to `max_rounds` of delegation, then synthesize once from all reports.
-    /// At the limit no further policy call is made. A worker may be selected once
-    /// per round; its own agent memory and tool policies still apply. This method
-    /// does not stream, checkpoint or retry.
-    ///
-    /// # Errors
-    /// Rejects zero rounds, invalid input or decisions, and concurrent operations.
-    /// Stops on policy, worker or synthesis failure or interruption.
-    pub async fn run_rounds(
-        &self,
-        input: Msg,
-        policy: &dyn DelegationPolicy,
-        max_rounds: usize,
-    ) -> Result<DelegationOutput, DelegationError> {
-        let mut rounds = Vec::new();
-        match self
-            .collaborate(&input, policy, max_rounds, &mut rounds)
-            .await
-        {
-            Ok((stop, message)) => Ok(DelegationOutput {
-                rounds,
-                stop,
-                message,
-            }),
-            Err(cause) => Err(DelegationError { cause, rounds }),
+impl From<Failure> for DelegationError {
+    fn from(cause: Failure) -> Self {
+        Self {
+            cause,
+            rounds: Vec::new(),
         }
-    }
-
-    async fn collaborate(
-        &self,
-        input: &Msg,
-        policy: &dyn DelegationPolicy,
-        max_rounds: usize,
-        rounds: &mut Vec<DelegationRound>,
-    ) -> Result<(DelegationStop, Msg), Failure> {
-        let _guard = self.operation.try_lock().map_err(|_| Failure::Busy)?;
-        let mut interrupt = self.interrupt.token();
-        if max_rounds == 0 {
-            return Err(Failure::InvalidRoundLimit);
-        }
-        let input = input
-            .text_content("\n")
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(Failure::EmptyInput)?;
-        let mut reports = Vec::new();
-        let mut stop = DelegationStop::RoundLimit;
-        for round in 1..=max_rounds {
-            let context = DelegationContext {
-                input: &input,
-                catalog: &self.catalog,
-                reports: &reports,
-                round,
-                max_rounds,
-                leader: self.model.as_ref(),
-            };
-            let decision = tokio::select! {
-                biased;
-                () = interrupt.cancelled() => return Err(Failure::Interrupted),
-                result = async { policy.decide(context).await } => result?,
-            };
-            let plan = match decision {
-                DelegationDecision::Finish { usage } => {
-                    if reports.is_empty() {
-                        return Err(Failure::InvalidPlan);
-                    }
-                    stop = DelegationStop::Policy { usage };
-                    break;
-                }
-                DelegationDecision::Delegate(plan) => plan,
-            };
-            self.validate_assignments(&plan.assignments)?;
-            let selected = self.select_workers(&plan);
-            let result = run_branches(&selected, self.max_concurrency, interrupt.clone(), |i| {
-                Msg::user(&plan.assignments[i].task)
-            })
-            .await;
-            let branches = match result {
-                Ok(output) => output.branches,
-                Err(error) => {
-                    rounds.push(DelegationRound {
-                        plan,
-                        branches: error.branches,
-                    });
-                    return Err(error.cause.into());
-                }
-            };
-            let current = DelegationRound { plan, branches };
-            let visible = current.append_reports(round, &mut reports);
-            rounds.push(current);
-            visible?;
-        }
-        let request = Self::summary_request(&input, &reports);
-        let response = self
-            .generate(request, &mut interrupt, Failure::Synthesis)
-            .await?;
-        Ok((stop, Self::final_message(&response)?))
     }
 }
 

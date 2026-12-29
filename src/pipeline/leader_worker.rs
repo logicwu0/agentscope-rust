@@ -7,8 +7,11 @@ pub use checkpoint::{
 };
 mod delegation;
 pub use delegation::{
-    DelegationContext, DelegationDecision, DelegationError, DelegationFuture, DelegationOutput,
-    DelegationPolicy, DelegationRound, DelegationStop, ModelDelegationPolicy, WorkerReport,
+    DELEGATION_CHECKPOINT_VERSION, DelegationCheckpoint, DelegationContext, DelegationDecision,
+    DelegationError, DelegationEvent, DelegationEventStream, DelegationFuture, DelegationOutput,
+    DelegationPolicy, DelegationRecord, DelegationRound, DelegationStop, DelegationStore,
+    DelegationStreamFuture, InMemoryDelegationStore, ModelDelegationPolicy, PendingRound,
+    WorkerReport,
 };
 mod protocol;
 mod streaming;
