@@ -12,11 +12,13 @@ pub mod pipeline;
 pub mod tool;
 
 pub use pipeline::{
-    InMemoryLeaderWorkerStore, InMemoryParallelStore, InMemoryPipelineStore, InMemoryRoutedStore,
+    DelegationContext, DelegationDecision, DelegationError, DelegationFuture, DelegationOutput,
+    DelegationPolicy, DelegationRound, DelegationStop, InMemoryLeaderWorkerStore,
+    InMemoryParallelStore, InMemoryPipelineStore, InMemoryRoutedStore,
     LEADER_WORKER_CHECKPOINT_VERSION, LeaderWorkerCheckpoint, LeaderWorkerError, LeaderWorkerEvent,
     LeaderWorkerEventStream, LeaderWorkerFailure, LeaderWorkerOutput, LeaderWorkerPipeline,
-    LeaderWorkerRecord, LeaderWorkerStore, LeaderWorkerStreamFuture, ModelRouter,
-    ModelRouterConfigError, PARALLEL_CHECKPOINT_VERSION, PIPELINE_CHECKPOINT_VERSION,
+    LeaderWorkerRecord, LeaderWorkerStore, LeaderWorkerStreamFuture, ModelDelegationPolicy,
+    ModelRouter, ModelRouterConfigError, PARALLEL_CHECKPOINT_VERSION, PIPELINE_CHECKPOINT_VERSION,
     ParallelBranchCheckpoint, ParallelBranchOutcome, ParallelBranchResult, ParallelCheckpoint,
     ParallelError, ParallelEvent, ParallelEventStream, ParallelFailure, ParallelFuture,
     ParallelOutput, ParallelPipeline, ParallelRecord, ParallelStore, ParallelStreamFuture,
@@ -27,7 +29,7 @@ pub use pipeline::{
     RouteSelectionFuture, RoutedCheckpoint, RoutedCheckpointStatus, RoutedConfigError, RoutedError,
     RoutedEvent, RoutedEventStream, RoutedFailure, RoutedFuture, RoutedOutput, RoutedPipeline,
     RoutedRecord, RoutedStore, RoutedStreamFuture, SequentialPipeline, WorkerAssignment,
-    WorkerPlan,
+    WorkerPlan, WorkerReport,
 };
 
 pub use agent::{

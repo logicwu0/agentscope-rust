@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod checkpoint;
+mod delegation;
 mod streaming;
 
 fn worker(name: &str, model: Arc<MockChatModel>) -> Arc<dyn Agent> {

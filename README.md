@@ -109,6 +109,7 @@ cargo run --example agent_as_tool
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
 cargo run --example leader_worker_checkpoint
+cargo run --example leader_worker_rounds
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -1096,7 +1097,7 @@ state finalization. This API creates no checkpoint. Offline streaming example:
 
 ### Leader-Worker delegation
 
-`LeaderWorkerPipeline` uses one leader model twice: to assign distinct tasks to a
+`LeaderWorkerPipeline::run` uses one leader model twice: to assign distinct tasks to a
 subset of workers, then to synthesize a final answer. Unlike `ParallelPipeline`,
 workers do not all receive the same input. Run the [offline editor/reviewer
 example](examples/leader_worker.rs) with `cargo run --example leader_worker`.
@@ -1179,6 +1180,38 @@ runner per key. Revision checks protect writes, not exactly-once model calls.
 - The record includes private tasks and raw replies. Protect the store and
   configure each worker's durable session separately. Pipeline recovery does
   not restore agent memory, approve tools or roll back side effects.
+
+### Multi-round Leader-Worker collaboration
+
+Use `run_rounds` when new tasks depend on earlier answers. The built-in
+`ModelDelegationPolicy` asks the leader to assign work, then review the visible
+reports and either fill gaps or finish. An empty assignments array is valid
+only after a successful round.
+
+```rust
+use agentscope::{ModelDelegationPolicy, Msg};
+
+let result = team.run_rounds(
+    Msg::user("Draft a notice, check for missing details, then revise as needed."),
+    &ModelDelegationPolicy,
+    3,
+).await?;
+println!("{:?}: {:?}", result.stop, result.message.text_content(""));
+```
+
+Implement `DelegationPolicy::decide` to control assignments from round one.
+The [offline example](examples/leader_worker_rounds.rs) passes a draft to a reviewer
+and asks the editor to revise only if needed. Run `cargo run --example leader_worker_rounds`.
+The policy sees the visible request, worker catalog, round budget and ordered
+reports. Include relevant context in each task: workers do not automatically
+receive other workers' replies.
+
+Each round validates its entire plan before dispatch. A worker can appear once
+per round and return in later rounds. On `Finish` or reaching the positive round
+limit, the leader synthesizes all reports once. At the limit the pipeline skips
+the next decision. Errors stop the run without retry. Both success and error
+retain raw branch results in `rounds`; protect these as private data. Streaming
+and checkpoint recovery are currently single-round only.
 
 ## Roadmap / TODO
 
@@ -1282,6 +1315,7 @@ after they have been exercised by working examples.
 - [x] Leader-Worker planning, bounded delegation and synthesis
 - [x] Leader-Worker streams with worker progress and incremental synthesis
 - [x] Leader-Worker checkpointed recovery, SQLite persistence and explicit reconciliation
+- [x] Multi-round Leader-Worker collaboration with pluggable delegation policies
 
 ### Storage Plugins
 

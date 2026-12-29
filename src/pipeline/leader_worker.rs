@@ -1,9 +1,14 @@
-//! One structured plan, bounded worker execution, then one leader synthesis.
+//! Bounded worker execution with single-round or policy-driven delegation.
 
 mod checkpoint;
 pub use checkpoint::{
     InMemoryLeaderWorkerStore, LEADER_WORKER_CHECKPOINT_VERSION, LeaderWorkerCheckpoint,
     LeaderWorkerRecord, LeaderWorkerStore,
+};
+mod delegation;
+pub use delegation::{
+    DelegationContext, DelegationDecision, DelegationError, DelegationFuture, DelegationOutput,
+    DelegationPolicy, DelegationRound, DelegationStop, ModelDelegationPolicy, WorkerReport,
 };
 mod protocol;
 mod streaming;
@@ -57,6 +62,8 @@ pub enum LeaderWorkerFailure {
     Busy,
     Interrupted,
     EmptyInput,
+    InvalidRoundLimit,
+    Policy(String),
     UnsupportedModel,
     Planning(ModelError),
     InvalidPlan,
@@ -88,28 +95,41 @@ impl From<LeaderWorkerFailure> for LeaderWorkerError {
 
 impl LeaderWorkerError {
     fn workers(plan: WorkerPlan, error: ParallelError) -> Self {
-        let cause = match error.cause {
-            ParallelFailure::Interrupted => LeaderWorkerFailure::Interrupted,
-            ParallelFailure::Store(message) => LeaderWorkerFailure::Store(message),
-            ParallelFailure::UnsafeResume(message) => LeaderWorkerFailure::UnsafeResume(message),
-            ParallelFailure::Busy => LeaderWorkerFailure::Busy,
-            ParallelFailure::AgentFailures => LeaderWorkerFailure::WorkerFailures,
-        };
         Self {
-            cause,
+            cause: error.cause.into(),
             plan: Some(plan),
             branches: error.branches,
         }
     }
 }
 
+impl From<ParallelFailure> for LeaderWorkerFailure {
+    fn from(cause: ParallelFailure) -> Self {
+        match cause {
+            ParallelFailure::Interrupted => LeaderWorkerFailure::Interrupted,
+            ParallelFailure::Store(message) => LeaderWorkerFailure::Store(message),
+            ParallelFailure::UnsafeResume(message) => LeaderWorkerFailure::UnsafeResume(message),
+            ParallelFailure::Busy => LeaderWorkerFailure::Busy,
+            ParallelFailure::AgentFailures => LeaderWorkerFailure::WorkerFailures,
+        }
+    }
+}
+
 impl fmt::Display for LeaderWorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cause.fmt(f)
+    }
+}
+
+impl fmt::Display for LeaderWorkerFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use LeaderWorkerFailure as Failure;
-        f.write_str(match &self.cause {
+        f.write_str(match self {
             Failure::Busy => "leader-worker pipeline is busy",
             Failure::Interrupted => "leader-worker pipeline interrupted",
             Failure::EmptyInput => "leader needs nonblank visible input",
+            Failure::InvalidRoundLimit => "delegation requires at least one round",
+            Failure::Policy(_) => "delegation policy failed",
             Failure::UnsupportedModel => {
                 "leader needs structured output and, for streaming runs, streaming support"
             }
@@ -138,7 +158,7 @@ impl std::error::Error for LeaderWorkerError {
     }
 }
 
-/// A model chooses one or more workers and synthesizes their visible answers.
+/// A model or policy chooses workers; the leader synthesizes their visible answers.
 ///
 /// Catalog descriptions are trusted configuration, not authorization. Use separate
 /// workers and session keys. Each worker receives only its assigned task, which may
@@ -280,12 +300,15 @@ impl LeaderWorkerPipeline {
         let request = self.plan_request(&text)?;
         let response = self.generate(request, interrupt, Failure::Planning).await?;
         let plan = self.decode_plan(&response)?;
-        let selected = plan
-            .assignments
+        let selected = self.select_workers(&plan);
+        Ok((text, plan, selected))
+    }
+
+    fn select_workers(&self, plan: &WorkerPlan) -> Vec<Stage> {
+        plan.assignments
             .iter()
             .map(|a| self.workers[&a.worker].clone())
-            .collect();
-        Ok((text, plan, selected))
+            .collect()
     }
 
     async fn generate(

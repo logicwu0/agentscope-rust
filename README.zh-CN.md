@@ -92,6 +92,7 @@ cargo run --example agent_as_tool
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
 cargo run --example leader_worker_checkpoint
+cargo run --example leader_worker_rounds
 cargo run --example interruption
 cargo run --example state
 cargo run --example session_state
@@ -882,7 +883,7 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 
 ### Leader-Worker 任务委派
 
-`LeaderWorkerPipeline` 调用同一个 Leader 模型两次：先挑选合适的成员并分配独立任务，
+`LeaderWorkerPipeline::run` 调用同一个 Leader 模型两次：先挑选合适的成员并分配独立任务，
 再根据结果生成最终答复。与 `ParallelPipeline` 不同，成员收到的任务可以各不相同。
 运行 `cargo run --example leader_worker` 可体验[离线编辑与审稿示例](examples/leader_worker.rs)。
 
@@ -952,6 +953,34 @@ Leader 只接收输入中的可见文本。计划必须至少包含一项任务�
   请重新读取记录后再继续。
 - 记录包含任务和原始回复，请保护存储并为各成员单独配置持久化会话。
   流程恢复不会代替成员恢复记忆、批准工具或回滚副作用。
+
+### Leader-Worker 多轮协作
+
+当下一轮任务取决于上一轮结果时，可以使用 `run_rounds`。内置的
+`ModelDelegationPolicy` 让 Leader 先分工，再根据已有报告决定补派任务还是结束。
+至少成功执行一轮后，模型才可以用空的任务列表表示结束。
+
+```rust
+use agentscope::{ModelDelegationPolicy, Msg};
+
+let result = team.run_rounds(
+    Msg::user("起草一份通知，检查有无遗漏，必要时修改。"),
+    &ModelDelegationPolicy,
+    3,
+).await?;
+println!("{:?}: {:?}", result.stop, result.message.text_content(""));
+```
+
+实现 `DelegationPolicy::decide` 就能从第一轮开始自定义分工算法。
+运行 `cargo run --example leader_worker_rounds`，查看[离线示例](examples/leader_worker_rounds.rs)
+如何把初稿交给审稿人，只有收到修改意见才让编辑返工。策略可以读取用户的可见文本、
+成员目录、当前轮次、轮数上限和按分工顺序排列的可见报告。成员不会自动收到其他成员的
+答复，分配任务时请带上必要的上下文。
+
+每轮先校验完整计划，再按并发上限执行。同一成员每轮最多分配一次，后续轮次可以再次参与。
+策略返回 `Finish` 或达到轮数上限（必须为正数）后，Leader 会根据全部报告汇总一次；
+达到上限时不会再调用策略。出错时立即停止后续轮次，不自动重试。成功和失败结果的
+`rounds` 都保留原始分支结果，请注意保护隐私。流式执行和检查点恢复目前仅支持单轮。
 
 ## 路线图 / TODO
 
@@ -1054,6 +1083,7 @@ Leader 只接收输入中的可见文本。计划必须至少包含一项任务�
 - [x] Leader-Worker 规划、有并发上限的任务委派与汇总
 - [x] Leader-Worker 成员进度事件与流式汇总
 - [x] Leader-Worker 检查点恢复、SQLite 持久化及显式结果核对
+- [x] Leader-Worker 多轮协作与可替换的分工策略
 
 ### 存储插件
 
