@@ -1,8 +1,9 @@
-//! Sequential, bounded parallel, routed and leader-worker orchestration.
+//! Sequential, bounded parallel, routed, handoff and leader-worker orchestration.
 
 mod checkpoint;
 mod error;
 mod event;
+mod handoff;
 mod leader_worker;
 mod parallel;
 mod routed;
@@ -14,6 +15,11 @@ pub use checkpoint::{
 };
 pub use error::{PipelineConfigError, PipelineError, PipelineFailure};
 pub use event::PipelineEvent;
+pub use handoff::{
+    HANDOFF_CHECKPOINT_VERSION, HandoffCheckpoint, HandoffConfigError, HandoffEvent,
+    HandoffEventStream, HandoffMember, HandoffPipeline, HandoffRecord, HandoffStore,
+    HandoffStreamFuture, InMemoryHandoffStore,
+};
 pub use leader_worker::{
     DELEGATION_CHECKPOINT_VERSION, DelegationCheckpoint, DelegationContext, DelegationDecision,
     DelegationError, DelegationEvent, DelegationEventStream, DelegationFuture, DelegationOutput,
@@ -62,7 +68,7 @@ pub struct PipelineStep {
 /// Completed run with the last reply and all observed stage results.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PipelineOutput {
-    /// Last agent's original reply, not a synthesized message.
+    /// Last agent's reply. Handoff pipelines expose only the visible answer here.
     pub message: Msg,
     /// Original completed outputs; may contain private metadata/thinking.
     pub steps: Vec<PipelineStep>,

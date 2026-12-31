@@ -1,9 +1,10 @@
-//! Independent `SQLite` tables for revisioned parallel and leader-worker checkpoints.
+//! Independent `SQLite` tables for revisioned multi-agent checkpoints.
 
 use agentscope::{
-    DelegationCheckpoint, DelegationRecord, DelegationStore, LeaderWorkerCheckpoint,
-    LeaderWorkerRecord, LeaderWorkerStore, ParallelCheckpoint, ParallelRecord, ParallelStore,
-    PipelineStoreError, PipelineStoreFuture, StateKey,
+    DelegationCheckpoint, DelegationRecord, DelegationStore, HandoffCheckpoint, HandoffRecord,
+    HandoffStore, LeaderWorkerCheckpoint, LeaderWorkerRecord, LeaderWorkerStore,
+    ParallelCheckpoint, ParallelRecord, ParallelStore, PipelineStoreError, PipelineStoreFuture,
+    StateKey,
 };
 use std::{path::Path, time::Duration};
 use tokio_rusqlite::{
@@ -179,6 +180,14 @@ checkpoint_store!(
     DelegationRecord,
     DelegationCheckpoint,
     "delegation"
+);
+
+checkpoint_store!(
+    SQLiteHandoffStore,
+    HandoffStore,
+    HandoffRecord,
+    HandoffCheckpoint,
+    "handoff"
 );
 
 fn positive_revision(revision: i64, namespace: &str) -> Result<u64, PipelineStoreError> {

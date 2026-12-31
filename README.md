@@ -106,6 +106,8 @@ cargo run --example hooks
 cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
+cargo run --example agent_handoff
+cargo run -p agentscope-state-sqlite --example handoff_restart
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
 cargo run --example leader_worker_checkpoint
@@ -670,6 +672,7 @@ Start with who decides which agents run. Each link opens an offline example.
 | Ask several reviewers the same question independently | [ParallelPipeline](examples/parallel_pipeline.rs) | Separate results in configured order |
 | Send a request to one agent chosen by your application | [RoutedPipeline](examples/routed_pipeline.rs) | The selected agent's original reply |
 | Let a model choose one specialist from an allowed list | [ModelRouter](examples/model_routed_pipeline.rs) | The selected route and specialist's reply on success |
+| Let each agent answer or pass control to an allowed peer | [HandoffPipeline](examples/agent_handoff.rs) | The final visible answer and ordered agent replies |
 | Let a parent agent consult a specialist during its own reasoning loop | [AgentTool](examples/agent_as_tool.rs) | A tool result the parent can use in its next step |
 | Let a leader split a request into distinct tasks and combine the answers | [LeaderWorkerPipeline](examples/leader_worker.rs) | The plan, worker results and a synthesized answer |
 
@@ -1096,6 +1099,74 @@ terminal, rollback or replay. Consume through the routed terminal for target
 state finalization. This API creates no checkpoint. Offline streaming example:
 `cargo run --example model_routed_pipeline_stream`.
 
+### Agent handoff
+
+In the [offline example](examples/agent_handoff.rs), triage sends an invoice
+question to billing, which passes it to records. Records answers directly.
+There is no return to the sender or leader synthesis. Run `cargo run --example agent_handoff`.
+
+```rust
+use agentscope::{HandoffMember, HandoffPipeline, Msg};
+use std::sync::Arc;
+
+let team = HandoffPipeline::new(vec![
+    HandoffMember::react(triage, ["billing", "records"]),
+    HandoffMember::react(billing, ["records"]),
+    HandoffMember::terminal(Arc::new(records)),
+], 2)?;
+let output = team.run("triage", Msg::user("Is invoice 42 paid?")).await?;
+println!("{}", output.message.text_content("").unwrap_or_default());
+```
+
+`HandoffMember::react` installs a structured-output schema and instructions on
+a delegating ReAct agent. Use a compatible model. For a custom `Agent`, use
+`HandoffMember::new(agent, targets)`. Return one completed structured block:
+`{"target":"billing","message":"Check invoice 42."}` to transfer, or
+`{"target":null,"message":"Paid."}` to answer. Plain text from custom or
+terminal agents is an answer, never a command, even if it looks like JSON.
+
+The entry receives the original input. Each peer gets only the explicit message
+as new user text named for its sender. Keep agent memory and session keys
+separate. The pipeline checks each sender's target list, but does not redact
+the text or grant tool permissions. The limit counts transfers, not the entry.
+Revisits are allowed; an unauthorized or over-budget transfer stops before dispatch.
+
+Use `team.stream("triage", input).await?` for `HandoffEvent` values. A
+`Transferred` event precedes dispatch. Poll through top-level `Finished` or
+`Error`; nested agent events and raw `steps` can include private data.
+Interrupting or dropping the stream does not undo side effects. Ordinary
+`run` and `stream` do not create checkpoints. No mode retries automatically.
+
+### Handoff checkpoint recovery
+
+Run `cargo run -p agentscope-state-sqlite --example handoff_restart` to
+[stop after a transfer and reopen the database](plugins/agentscope-state-sqlite/examples/handoff_restart.rs).
+Use `InMemoryHandoffStore` within one process or the [SQLite plugin](plugins/agentscope-state-sqlite/README.md)
+for restart recovery.
+
+| Operation | Non-streaming | Streaming |
+| --- | --- | --- |
+| Start with an unused key | `run_checkpointed(&store, key, entry, input)` | `stream_checkpointed(&store, key, entry, input)` |
+| Continue saved work | `resume_checkpointed(&store, key)` | `resume_checkpointed_stream(&store, key)` |
+
+Keep agent names, each ordered target list and the handoff limit unchanged.
+The pipeline validates the saved chain and message before continuing. Each
+assistant reply must be named for its author. Modes can switch on resume.
+
+- `Ready`: the saved recipient and input can run. A new checkpointed stream
+  starts here. `Transferred` confirms this boundary before the next dispatch.
+- `InFlight`: committed before `Started`, even if the agent has not yet run.
+  A nested agent's `Finished` does not confirm a pipeline write. Never replay
+  uncertain work. Verify the agent's state and external effects first, then
+  call `team.reconcile_checkpointed(&store, key, revision, reply).await?`.
+  This records a verified transfer or final reply without calling an agent.
+- `Finished`: read `record.checkpoint.finished_output()` without resuming.
+  Only top-level `Finished` confirms a committed answer.
+
+Protect raw replies and inputs in storage. Reload after uncertain writes.
+Use one active runner per key. Revisions guard dispatch but do not roll back
+effects, approve tools or restore each agent's own memory.
+
 ### Leader-Worker delegation
 
 `LeaderWorkerPipeline::run` uses one leader model twice: to assign distinct tasks to a
@@ -1346,6 +1417,8 @@ after they have been exercised by working examples.
 - [x] Basic non-streaming model-assisted route selection with strict local allowlists
 - [x] Model-selected target streaming with shared cancellation and original events
 - [ ] Checkpointed automatic selection/recovery
+- [x] Agent-directed handoff with per-sender permissions, a transfer limit and streaming
+- [x] Handoff checkpoint recovery, verified replies and SQLite persistence
 - [x] Leader-Worker planning, bounded delegation and synthesis
 - [x] Leader-Worker streams with worker progress and incremental synthesis
 - [x] Leader-Worker checkpointed recovery, SQLite persistence and explicit reconciliation

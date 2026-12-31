@@ -3,11 +3,23 @@
 This optional workspace plugin provides `SQLiteStateStore` for agent snapshots,
 `SQLitePipelineStore` for sequential progress, `SQLiteParallelStore` for parallel
 branch progress, `SQLiteLeaderWorkerStore` for single-round delegation,
-`SQLiteDelegationStore` for multi-round collaboration, and
+`SQLiteDelegationStore` for multi-round collaboration, `SQLiteHandoffStore`
+for peer-to-peer handoffs, and
 `SQLiteRoutedStore` for explicit routed progress. Each uses
 independent tables and schema metadata, so they can share a database and even a
 `StateKey` without overwriting each other. Separate agents still need distinct
 state keys to preserve independent conversations.
+
+`SQLiteHandoffStore::open(path).await?` stores each handoff chain in a single
+revisioned row in `agentscope_handoff_checkpoints`. A transfer commits its
+sender's reply and the recipient's input together. Resume only `Ready` work;
+verify external effects before reconciling `InFlight` work. See
+[handoff recovery](../../README.md#handoff-checkpoint-recovery) and the
+[offline restart example](examples/handoff_restart.rs):
+
+```bash
+cargo run -p agentscope-state-sqlite --example handoff_restart
+```
 
 `SQLiteLeaderWorkerStore` keeps the plan, worker states and final answer in a
 single revisioned row in `agentscope_leader_worker_checkpoints`. Reopen the

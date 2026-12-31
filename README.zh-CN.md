@@ -89,6 +89,8 @@ cargo run --example hooks
 cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
+cargo run --example agent_handoff
+cargo run -p agentscope-state-sqlite --example handoff_restart
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
 cargo run --example leader_worker_checkpoint
@@ -558,6 +560,7 @@ HTTP/OAuth、动态刷新、资源/提示词和多模态映射留在 TODO；不�
 | 让多名审稿人独立回答同一个问题 | [ParallelPipeline](examples/parallel_pipeline.rs) | 按配置顺序排列的独立结果 |
 | 由应用指定一个 Agent 处理请求 | [RoutedPipeline](examples/routed_pipeline.rs) | 所选 Agent 的原始回复 |
 | 由模型从允许的名单中选择一名专家 | [ModelRouter](examples/model_routed_pipeline.rs) | 成功时返回所选路由和专家的回复 |
+| 由当前 Agent 决定直接答复或转交给其他成员 | [HandoffPipeline](examples/agent_handoff.rs) | 最终可见答复及按顺序保存的成员回复 |
 | 让主 Agent 在推理过程中按需咨询专家 | [AgentTool](examples/agent_as_tool.rs) | 主 Agent 下一步可用的工具结果 |
 | 让 Leader 拆分任务、分派给不同成员并汇总 | [LeaderWorkerPipeline](examples/leader_worker.rs) | 分工计划、成员结果和综合答复 |
 
@@ -882,6 +885,68 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 应读取到路由终态。这个 API 不创建检查点。离线流式示例：
 `cargo run --example model_routed_pipeline_stream`。
 
+### Agent 自主交接
+
+运行 `cargo run --example agent_handoff` 查看[离线示例](examples/agent_handoff.rs)：
+分诊 Agent 把发票问题交给账务，账务再转交给记录查询。最后一位直接答复用户，
+无需回到发起者或由 Leader 汇总。
+
+```rust
+use agentscope::{HandoffMember, HandoffPipeline, Msg};
+use std::sync::Arc;
+
+let team = HandoffPipeline::new(vec![
+    HandoffMember::react(triage, ["billing", "records"]),
+    HandoffMember::react(billing, ["records"]),
+    HandoffMember::terminal(Arc::new(records)),
+], 2)?;
+let output = team.run("triage", Msg::user("42 号发票付过款了吗？")).await?;
+println!("{}", output.message.text_content("").unwrap_or_default());
+```
+
+`HandoffMember::react` 为可转交的 ReAct 成员添加决策指令和结构化输出约束，请使用支持
+结构化输出的模型。自定义 `Agent` 用 `HandoffMember::new(agent, targets)` 注册。
+返回一个已完成的结构化输出块，内容为 `{"target":"billing","message":"查询 42 号发票。"}`
+表示转交，`{"target":null,"message":"已付款。"}` 表示直接答复。
+自定义成员或终点成员返回的普通文本即使看起来像 JSON，也不会触发交接。
+
+入口成员收到原始输入。下一位只收到以转交者命名的新用户消息，内容是显式填写的
+`message`。请给各成员配置独立记忆和会话键。框架检查每位转交者的目标名单，
+不会自动给文本脱敏或授予工具权限。上限只计算转交次数，不含入口；允许回访，
+但目标未获允许或超出次数时会在派发前停止。
+
+调用 `team.stream("triage", input).await?` 读取 `HandoffEvent`。
+`Transferred` 在下一位开始前发出，请读到顶层 `Finished` 或 `Error`。
+成员内部事件和原始 `steps` 可能含有隐私数据。中断或丢弃流不撤销已有副作用；
+交接流程不自动重试。普通的 `run` 和 `stream` 不创建检查点。
+
+### Handoff 检查点恢复
+
+运行 `cargo run -p agentscope-state-sqlite --example handoff_restart`，查看
+[离线示例](plugins/agentscope-state-sqlite/examples/handoff_restart.rs)如何在交接后关闭数据库，
+重新打开后直接从账务 Agent 继续。进程内可用 `InMemoryHandoffStore`，重启后恢复请用
+[SQLite 插件](plugins/agentscope-state-sqlite/README.md)的 `SQLiteHandoffStore`。
+
+| 操作 | 非流式 | 流式 |
+| --- | --- | --- |
+| 使用新键启动 | `run_checkpointed(&store, key, entry, input)` | `stream_checkpointed(&store, key, entry, input)` |
+| 继续已有任务 | `resume_checkpointed(&store, key)` | `resume_checkpointed_stream(&store, key)` |
+
+恢复时保持成员名称、各自的转交名单及顺序、交接次数上限不变，可以切换流式模式。
+框架会校验已保存的交接链和消息，每条助手回复须使用对应成员的名字。
+
+- `Ready`：可用保存的输入调用当前成员。新建检查点流后处于此状态。
+  收到 `Transferred` 表示交接已保存，下一位尚未启动。
+- `InFlight`：在 `Started` 前写入，即使成员可能还没运行，也不会自动重放。
+  成员自己的 `Finished` 不代表交接已保存。请先核对成员状态和外部副作用，再调用
+  `team.reconcile_checkpointed(&store, key, revision, reply).await?` 补录已核实的
+  转交或最终答复。补录不会调用 Agent。
+- `Finished`：直接读取 `record.checkpoint.finished_output()`，无需恢复。
+  只有顶层 `Finished` 表示最终答复已保存。
+
+记录包含原始输入和回复，请保护存储。同一键只运行一个实例，写入结果不确定时先重新读取。
+版本检查可以防止重复派发，不会撤销外部副作用、批准工具或恢复各成员自己的记忆。
+
 ### Leader-Worker 任务委派
 
 `LeaderWorkerPipeline::run` 调用同一个 Leader 模型两次：先挑选合适的成员并分配独立任务，
@@ -1109,6 +1174,8 @@ println!("{:?}: {:?}", result.stop, result.message.text_content(""));
 - [x] 基础非流式模型辅助路由选择与严格本地白名单
 - [x] 模型自动选路流式执行、共享中断与原始事件转发
 - [ ] 自动选路检查点/恢复
+- [x] Agent 自主交接、按成员限制转交目标、交接次数上限与流式事件
+- [x] Handoff 检查点恢复、显式结果核对与 SQLite 持久化
 - [x] Leader-Worker 规划、有并发上限的任务委派与汇总
 - [x] Leader-Worker 成员进度事件与流式汇总
 - [x] Leader-Worker 检查点恢复、SQLite 持久化及显式结果核对
