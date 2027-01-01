@@ -107,6 +107,7 @@ cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
 cargo run --example agent_handoff
+cargo run --example group_chat
 cargo run -p agentscope-state-sqlite --example handoff_restart
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
@@ -673,6 +674,7 @@ Start with who decides which agents run. Each link opens an offline example.
 | Send a request to one agent chosen by your application | [RoutedPipeline](examples/routed_pipeline.rs) | The selected agent's original reply |
 | Let a model choose one specialist from an allowed list | [ModelRouter](examples/model_routed_pipeline.rs) | The selected route and specialist's reply on success |
 | Let each agent answer or pass control to an allowed peer | [HandoffPipeline](examples/agent_handoff.rs) | The final visible answer and ordered agent replies |
+| Let participants discuss a topic one speaker at a time | [GroupChatPipeline](examples/group_chat.rs) | Shared transcript, last visible reply and stop reason |
 | Let a parent agent consult a specialist during its own reasoning loop | [AgentTool](examples/agent_as_tool.rs) | A tool result the parent can use in its next step |
 | Let a leader split a request into distinct tasks and combine the answers | [LeaderWorkerPipeline](examples/leader_worker.rs) | The plan, worker results and a synthesized answer |
 
@@ -1099,6 +1101,48 @@ terminal, rollback or replay. Consume through the routed terminal for target
 state finalization. This API creates no checkpoint. Offline streaming example:
 `cargo run --example model_routed_pipeline_stream`.
 
+### Group chat
+
+Run `cargo run --example group_chat` for an [offline editorial discussion](examples/group_chat.rs).
+The reviewer can request another draft or end the discussion by approving it.
+The example implements `SpeakerSelectionPolicy` without changing agent code.
+
+```rust
+use agentscope::{GroupChatPipeline, Msg, RoundRobinSpeakerPolicy};
+
+let chat = GroupChatPipeline::new(vec![writer, reviewer])?;
+let result = chat.run(
+    Msg::user("Draft a notice and check the date and time."),
+    &RoundRobinSpeakerPolicy,
+    4,
+).await?;
+for turn in result.transcript {
+    println!("{}: {}", turn.speaker, turn.text);
+}
+```
+
+- `RoundRobinSpeakerPolicy` cycles in registration order. The limit counts
+  individual contributions: four turns with two participants means two each.
+- `ModelSpeakerPolicy::new(model)` asks a structured-output model for one exact
+  name, e.g. `{"speaker":"reviewer"}`. After the first contribution it can
+  return `{"speaker":null}` to finish. Selection is non-streaming.
+- Implement `SpeakerSelectionPolicy::select` to inspect the topic, participant
+  names, transcript, next turn and limit. Return `SpeakerDecision::Speak(name)`
+  or `Finish`. The pipeline rejects unknown names and an empty discussion.
+  It never calls the selector again at the limit.
+
+Each selected agent receives the visible topic and all prior public turns in
+a fresh user message. Only assistant text and complete structured output are
+shared, not thinking, metadata, tool results or media. Keep agent memories
+separate. Limit turns to control context growth. The last reply is not a
+summary; use the transcript for earlier drafts.
+
+Use `chat.stream(topic, &policy, limit).await?` for `GroupChatEvent` values.
+`SpeakerSelected` precedes dispatch. Show `TurnFinished` for public contributions;
+raw `Agent` events may contain private content. Poll through top-level
+`Finished` or `Error`. Errors retain completed turns; group chat does not
+automatically retry or persist a checkpoint.
+
 ### Agent handoff
 
 In the [offline example](examples/agent_handoff.rs), triage sends an invoice
@@ -1418,6 +1462,7 @@ after they have been exercised by working examples.
 - [x] Model-selected target streaming with shared cancellation and original events
 - [ ] Checkpointed automatic selection/recovery
 - [x] Agent-directed handoff with per-sender permissions, a transfer limit and streaming
+- [x] Streaming group chat with round-robin, model-based and custom speaker selection
 - [x] Handoff checkpoint recovery, verified replies and SQLite persistence
 - [x] Leader-Worker planning, bounded delegation and synthesis
 - [x] Leader-Worker streams with worker progress and incremental synthesis

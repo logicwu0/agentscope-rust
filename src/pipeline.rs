@@ -1,8 +1,9 @@
-//! Sequential, bounded parallel, routed, handoff and leader-worker orchestration.
+//! Sequential, bounded parallel, routed, group chat, handoff and leader-worker orchestration.
 
 mod checkpoint;
 mod error;
 mod event;
+mod group_chat;
 mod handoff;
 mod leader_worker;
 mod parallel;
@@ -15,6 +16,12 @@ pub use checkpoint::{
 };
 pub use error::{PipelineConfigError, PipelineError, PipelineFailure};
 pub use event::PipelineEvent;
+pub use group_chat::{
+    GroupChatError, GroupChatEvent, GroupChatEventStream, GroupChatFailure, GroupChatOutput,
+    GroupChatPipeline, GroupChatStop, GroupChatStreamFuture, GroupChatTurn, ModelSpeakerPolicy,
+    RoundRobinSpeakerPolicy, SpeakerDecision, SpeakerSelectionContext, SpeakerSelectionFuture,
+    SpeakerSelectionPolicy,
+};
 pub use handoff::{
     HANDOFF_CHECKPOINT_VERSION, HandoffCheckpoint, HandoffConfigError, HandoffEvent,
     HandoffEventStream, HandoffMember, HandoffPipeline, HandoffRecord, HandoffStore,
@@ -632,16 +639,18 @@ fn busy_error() -> PipelineError {
 }
 
 fn agent_terminal(event: &AgentEvent) -> Option<Result<Msg, PipelineFailure>> {
+    agent_outcome(event).map(|result| result.map_err(PipelineFailure::Agent))
+}
+
+fn agent_outcome(event: &AgentEvent) -> Option<Result<Msg, Box<AgentError>>> {
     match event {
         AgentEvent::Finished { message, .. } => Some(Ok(message.clone())),
-        AgentEvent::ToolConfirmationRequired { checkpoint } => Some(Err(PipelineFailure::Agent(
-            Box::new(AgentError::ToolConfirmationRequired {
+        AgentEvent::ToolConfirmationRequired { checkpoint } => {
+            Some(Err(Box::new(AgentError::ToolConfirmationRequired {
                 checkpoint: checkpoint.clone(),
-            }),
-        ))),
-        AgentEvent::Error { error, .. } => {
-            Some(Err(PipelineFailure::Agent(Box::new(error.clone()))))
+            })))
         }
+        AgentEvent::Error { error, .. } => Some(Err(Box::new(error.clone()))),
         _ => None,
     }
 }

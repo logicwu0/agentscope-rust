@@ -90,6 +90,7 @@ cargo run --example middleware
 cargo run --example tool_middleware
 cargo run --example agent_as_tool
 cargo run --example agent_handoff
+cargo run --example group_chat
 cargo run -p agentscope-state-sqlite --example handoff_restart
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
@@ -561,6 +562,7 @@ HTTP/OAuth、动态刷新、资源/提示词和多模态映射留在 TODO；不�
 | 由应用指定一个 Agent 处理请求 | [RoutedPipeline](examples/routed_pipeline.rs) | 所选 Agent 的原始回复 |
 | 由模型从允许的名单中选择一名专家 | [ModelRouter](examples/model_routed_pipeline.rs) | 成功时返回所选路由和专家的回复 |
 | 由当前 Agent 决定直接答复或转交给其他成员 | [HandoffPipeline](examples/agent_handoff.rs) | 最终可见答复及按顺序保存的成员回复 |
+| 多名 Agent 围绕同一话题逐个发言 | [GroupChatPipeline](examples/group_chat.rs) | 共享讨论记录、最后一次可见答复和停止原因 |
 | 让主 Agent 在推理过程中按需咨询专家 | [AgentTool](examples/agent_as_tool.rs) | 主 Agent 下一步可用的工具结果 |
 | 让 Leader 拆分任务、分派给不同成员并汇总 | [LeaderWorkerPipeline](examples/leader_worker.rs) | 分工计划、成员结果和综合答复 |
 
@@ -885,6 +887,44 @@ let output = pipeline.run_checkpointed(&store, key, selected.route, input).await
 应读取到路由终态。这个 API 不创建检查点。离线流式示例：
 `cargo run --example model_routed_pipeline_stream`。
 
+### 多 Agent 群聊
+
+运行 `cargo run --example group_chat` 查看[离线审稿示例](examples/group_chat.rs)。
+审稿人提出修改意见时，策略让作者继续修订；审稿人确认通过后，策略结束讨论。
+自定义选人逻辑只需要实现 `SpeakerSelectionPolicy`，不用修改 Agent。
+
+```rust
+use agentscope::{GroupChatPipeline, Msg, RoundRobinSpeakerPolicy};
+
+let chat = GroupChatPipeline::new(vec![writer, reviewer])?;
+let result = chat.run(
+    Msg::user("起草一份通知，检查日期和时间。"),
+    &RoundRobinSpeakerPolicy,
+    4,
+).await?;
+for turn in result.transcript {
+    println!("{}: {}", turn.speaker, turn.text);
+}
+```
+
+- `RoundRobinSpeakerPolicy` 按注册顺序轮流发言。上限按单次发言计算，两个成员发言四次即每人两次。
+- `ModelSpeakerPolicy::new(model)` 让支持结构化输出的模型选人，例如
+  `{"speaker":"reviewer"}`。至少有一次发言后，可以返回 `{"speaker":null}` 结束。
+  选人模型使用非流式调用。
+- 实现 `SpeakerSelectionPolicy::select` 可读取话题、成员名单、公开讨论记录、下一次发言序号和上限，
+  返回 `SpeakerDecision::Speak(name)` 或 `Finish`。框架拒绝名单外的成员及首次发言前结束，
+  达到上限后不会再次调用策略。
+
+每次只调用选中的成员，以新用户消息传入可见话题和此前全部公开发言。成员回复中只有文本和
+完整结构化输出会进入讨论记录，思考、元数据、工具结果和媒体不会自动转发。
+请为成员配置独立记忆，并限制发言次数以控制上下文长度。最后一条回复不是汇总，
+需要查看早先的稿件时请读取 `transcript`。
+
+调用 `chat.stream(topic, &policy, limit).await?` 读取 `GroupChatEvent`。
+`SpeakerSelected` 在调用成员前发出。展示公开内容时使用 `TurnFinished`，
+原始 `Agent` 事件可能包含隐私信息。请读到顶层 `Finished` 或 `Error`。
+出错时会保留已完成的发言，群聊目前不会自动重试或保存检查点。
+
 ### Agent 自主交接
 
 运行 `cargo run --example agent_handoff` 查看[离线示例](examples/agent_handoff.rs)：
@@ -1175,6 +1215,7 @@ println!("{:?}: {:?}", result.stop, result.message.text_content(""));
 - [x] 模型自动选路流式执行、共享中断与原始事件转发
 - [ ] 自动选路检查点/恢复
 - [x] Agent 自主交接、按成员限制转交目标、交接次数上限与流式事件
+- [x] 多 Agent 流式群聊，支持轮询、模型选人和自定义发言策略
 - [x] Handoff 检查点恢复、显式结果核对与 SQLite 持久化
 - [x] Leader-Worker 规划、有并发上限的任务委派与汇总
 - [x] Leader-Worker 成员进度事件与流式汇总
