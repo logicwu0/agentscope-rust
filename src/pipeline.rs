@@ -17,10 +17,11 @@ pub use checkpoint::{
 pub use error::{PipelineConfigError, PipelineError, PipelineFailure};
 pub use event::PipelineEvent;
 pub use group_chat::{
-    GroupChatError, GroupChatEvent, GroupChatEventStream, GroupChatFailure, GroupChatOutput,
-    GroupChatPipeline, GroupChatStop, GroupChatStreamFuture, GroupChatTurn, ModelSpeakerPolicy,
-    RoundRobinSpeakerPolicy, SpeakerDecision, SpeakerSelectionContext, SpeakerSelectionFuture,
-    SpeakerSelectionPolicy,
+    GROUP_CHAT_CHECKPOINT_VERSION, GroupChatCheckpoint, GroupChatError, GroupChatEvent,
+    GroupChatEventStream, GroupChatFailure, GroupChatOutput, GroupChatPipeline, GroupChatRecord,
+    GroupChatStatus, GroupChatStop, GroupChatStore, GroupChatStreamFuture, GroupChatTurn,
+    InMemoryGroupChatStore, ModelSpeakerPolicy, RoundRobinSpeakerPolicy, SpeakerDecision,
+    SpeakerSelectionContext, SpeakerSelectionFuture, SpeakerSelectionPolicy,
 };
 pub use handoff::{
     HANDOFF_CHECKPOINT_VERSION, HandoffCheckpoint, HandoffConfigError, HandoffEvent,

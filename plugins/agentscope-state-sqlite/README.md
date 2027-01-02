@@ -4,11 +4,23 @@ This optional workspace plugin provides `SQLiteStateStore` for agent snapshots,
 `SQLitePipelineStore` for sequential progress, `SQLiteParallelStore` for parallel
 branch progress, `SQLiteLeaderWorkerStore` for single-round delegation,
 `SQLiteDelegationStore` for multi-round collaboration, `SQLiteHandoffStore`
-for peer-to-peer handoffs, and
+for peer-to-peer handoffs, `SQLiteGroupChatStore` for group discussions, and
 `SQLiteRoutedStore` for explicit routed progress. Each uses
 independent tables and schema metadata, so they can share a database and even a
 `StateKey` without overwriting each other. Separate agents still need distinct
 state keys to preserve independent conversations.
+
+`SQLiteGroupChatStore::open(path).await?` stores the public transcript, speaker
+selection and dispatch status in one revisioned row in
+`agentscope_group_chat_checkpoints`. Reopen with the same key, ordered members
+and policy. Resume `Selecting` or `Ready`; reconcile `InFlight` only after
+verifying the reply and any external effects. See
+[group chat recovery](../../README.md#group-chat-checkpoint-recovery) and the
+[offline restart example](examples/group_chat_restart.rs):
+
+```bash
+cargo run -p agentscope-state-sqlite --example group_chat_restart
+```
 
 `SQLiteHandoffStore::open(path).await?` stores each handoff chain in a single
 revisioned row in `agentscope_handoff_checkpoints`. A transfer commits its

@@ -1,8 +1,8 @@
 //! Lazy group discussion. Dropping the stream stops selection and dispatch.
 
 use super::{
-    Discussion, Failure, GroupChatError, GroupChatOutput, GroupChatPipeline, GroupChatStop,
-    GroupChatTurn, SpeakerSelectionPolicy,
+    Discussion, Failure, GroupChatError, GroupChatOutput, GroupChatPipeline, GroupChatTurn,
+    SpeakerSelectionPolicy,
 };
 use crate::{AgentError, AgentEvent, Msg};
 use async_stream::stream;
@@ -57,14 +57,14 @@ impl GroupChatPipeline {
     ) -> GroupChatStreamFuture<'a> {
         Box::pin(async move {
             let guard = self.operation.try_lock().map_err(|_| Failure::Busy)?;
-            let chat = Discussion::new(&topic, max_turns, self.interrupt.token())?;
+            let chat = Discussion::new(&topic, max_turns, &self.names, self.interrupt.token())?;
             Ok(self.events(chat, policy, guard))
         })
     }
 
-    fn events<'a>(
+    pub(super) fn events<'a>(
         &'a self,
-        mut chat: Discussion,
+        mut chat: Discussion<'a>,
         policy: &'a dyn SpeakerSelectionPolicy,
         guard: MutexGuard<'a, ()>,
     ) -> GroupChatEventStream<'a> {
@@ -73,13 +73,14 @@ impl GroupChatPipeline {
             let result = 'run: loop {
                 let member = match chat.select(self, policy).await {
                     Ok(Some(member)) => member,
-                    Ok(None) => break chat.finish(GroupChatStop::Policy),
+                    Ok(None) => break chat.finish(),
                     Err(error) => break Err(error),
                 };
                 let speaker = &member.name;
-                let turn = chat.transcript.len() + 1;
+                let turn = chat.cp.transcript.len() + 1;
                 yield Event::SpeakerSelected { turn, speaker: speaker.clone() };
-                let input = chat.prompt(speaker, &self.names);
+                if let Err(error)=chat.begin(speaker).await {break Err(error);}
+                let input = chat.prompt(speaker);
                 let opened = tokio::select! {
                     biased;
                     () = chat.interrupt.cancelled() => Err(Failure::Interrupted),
@@ -115,12 +116,12 @@ impl GroupChatPipeline {
                     }
                     yield Event::Agent { turn, speaker: speaker.clone(), event };
                 };
-                if let Err(error) = chat.record(speaker, &reply) {
+                if let Err(error) = chat.record(speaker, &reply).await {
                     break Err(error);
                 }
-                yield Event::TurnFinished { contribution: chat.transcript[turn-1].clone() };
+                yield Event::TurnFinished { contribution: chat.cp.transcript[turn-1].clone() };
                 if chat.at_limit() {
-                    break chat.finish(GroupChatStop::TurnLimit);
+                    break chat.finish();
                 }
             };
             drop(guard);

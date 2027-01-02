@@ -91,6 +91,7 @@ cargo run --example tool_middleware
 cargo run --example agent_as_tool
 cargo run --example agent_handoff
 cargo run --example group_chat
+cargo run -p agentscope-state-sqlite --example group_chat_restart
 cargo run -p agentscope-state-sqlite --example handoff_restart
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
@@ -923,7 +924,31 @@ for turn in result.transcript {
 调用 `chat.stream(topic, &policy, limit).await?` 读取 `GroupChatEvent`。
 `SpeakerSelected` 在调用成员前发出。展示公开内容时使用 `TurnFinished`，
 原始 `Agent` 事件可能包含隐私信息。请读到顶层 `Finished` 或 `Error`。
-出错时会保留已完成的发言，群聊目前不会自动重试或保存检查点。
+普通的 `run` 和 `stream` 不保存进度，也不自动重试。
+
+#### 群聊检查点恢复
+
+[离线重启示例](plugins/agentscope-state-sqlite/examples/group_chat_restart.rs)
+在写作者发言后关闭 SQLite，重开数据库后由审稿人接着发言。
+使用新键调用 `run_checkpointed(&store, key, topic, &policy, limit)` 或
+`stream_checkpointed`。进程内使用 `InMemoryGroupChatStore`，跨重启使用
+`SQLiteGroupChatStore`。
+
+中断或存储报错后，导入 `GroupChatStore`，用 `store.load(&key).await?` 查看记录。
+按原顺序重建成员，并使用同一策略。普通和流式模式可以互相接续：
+`resume_checkpointed` 和 `resume_checkpointed_stream` 都接收 `(&store, key, &policy)`。
+
+| 已保存状态 | 下一步 |
+| --- | --- |
+| `Selecting` | 恢复后根据已保存的讨论记录选择下一位发言者。 |
+| `Ready` | 直接使用已选成员，不再调用选人策略。流式恢复会再次发出 `SpeakerSelected`。 |
+| `InFlight` | 先停止旧执行器并核实外部操作，再用该成员已核实的回复调用 `reconcile_checkpointed(&store, key, &policy, record.revision, reply)`。讨论未结束时需另行恢复。 |
+| `Finished` | 直接读取 `record.checkpoint.finished_output()`，不再调用成员。 |
+
+群聊保存成功后才会发出 `TurnFinished`，成员内部的 `Finished` 不能作为保存凭据。
+版本检查能阻止过期写入，不能撤销外部操作。请保护好话题和公开发言，成员的私有会话需要单独恢复。
+自定义选人策略须通过 `checkpoint_id()` 提供稳定、不含敏感信息的标识，并允许在选人结果保存前重复调用。
+内置模型策略使用模型名作为标识的一部分；检查点不恢复策略内部状态或模型配置。
 
 ### Agent 自主交接
 
@@ -1216,6 +1241,7 @@ println!("{:?}: {:?}", result.stop, result.message.text_content(""));
 - [ ] 自动选路检查点/恢复
 - [x] Agent 自主交接、按成员限制转交目标、交接次数上限与流式事件
 - [x] 多 Agent 流式群聊，支持轮询、模型选人和自定义发言策略
+- [x] 群聊检查点恢复、执行中回复核实和 SQLite 持久化
 - [x] Handoff 检查点恢复、显式结果核对与 SQLite 持久化
 - [x] Leader-Worker 规划、有并发上限的任务委派与汇总
 - [x] Leader-Worker 成员进度事件与流式汇总

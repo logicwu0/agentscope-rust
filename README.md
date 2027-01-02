@@ -108,6 +108,7 @@ cargo run --example tool_middleware
 cargo run --example agent_as_tool
 cargo run --example agent_handoff
 cargo run --example group_chat
+cargo run -p agentscope-state-sqlite --example group_chat_restart
 cargo run -p agentscope-state-sqlite --example handoff_restart
 cargo run --example leader_worker
 cargo run --example leader_worker_stream
@@ -1140,8 +1141,33 @@ summary; use the transcript for earlier drafts.
 Use `chat.stream(topic, &policy, limit).await?` for `GroupChatEvent` values.
 `SpeakerSelected` precedes dispatch. Show `TurnFinished` for public contributions;
 raw `Agent` events may contain private content. Poll through top-level
-`Finished` or `Error`. Errors retain completed turns; group chat does not
-automatically retry or persist a checkpoint.
+`Finished` or `Error`. Plain `run` and `stream` do not save progress or retry.
+
+#### Group chat checkpoint recovery
+
+The [offline restart example](plugins/agentscope-state-sqlite/examples/group_chat_restart.rs)
+closes SQLite after the writer's turn and resumes with the reviewer.
+Start with `run_checkpointed(&store, key, topic, &policy, limit)` or
+`stream_checkpointed` under a fresh key. Use `InMemoryGroupChatStore` for
+process-local progress or `SQLiteGroupChatStore` for restarts.
+
+After a stop or storage error, inspect `store.load(&key).await?` via `GroupChatStore`.
+Rebuild the same ordered group and policy. Both `resume_checkpointed` and
+`resume_checkpointed_stream` take `(&store, key, &policy)`, regardless of how the run started.
+
+| Saved status | Next action |
+| --- | --- |
+| `Selecting` | Resume to select the next speaker using all committed turns. |
+| `Ready` | Resume the saved choice without asking the policy again. The stream repeats `SpeakerSelected`. |
+| `InFlight` | Stop the old runner and verify effects. Call `reconcile_checkpointed(&store, key, &policy, record.revision, reply)` with the speaker's verified reply. Resume separately if unfinished. |
+| `Finished` | Read `record.checkpoint.finished_output()` without running any agent. |
+
+`TurnFinished` follows the durable write; a nested agent's `Finished` does not
+confirm it. Revisions prevent stale writes, not external side effects.
+Protect the topic and public transcript. Restore private agent sessions separately.
+Custom policies must implement `checkpoint_id()` with a stable, non-secret ID and
+tolerate repeated selection before a choice is saved. The built-in model policy
+uses the model name; policy internals and model settings are not restored.
 
 ### Agent handoff
 
@@ -1463,6 +1489,7 @@ after they have been exercised by working examples.
 - [ ] Checkpointed automatic selection/recovery
 - [x] Agent-directed handoff with per-sender permissions, a transfer limit and streaming
 - [x] Streaming group chat with round-robin, model-based and custom speaker selection
+- [x] Group chat checkpoint recovery, verified in-flight replies and SQLite persistence
 - [x] Handoff checkpoint recovery, verified replies and SQLite persistence
 - [x] Leader-Worker planning, bounded delegation and synthesis
 - [x] Leader-Worker streams with worker progress and incremental synthesis

@@ -33,6 +33,12 @@ pub type SpeakerSelectionFuture<'a> =
 /// Select the next speaker without dispatching an agent. The pipeline checks
 /// every decision. The future may be dropped on interruption or cancellation.
 pub trait SpeakerSelectionPolicy: Send + Sync {
+    /// Opt into checkpointing with a stable, non-secret algorithm and configuration ID.
+    /// Decisions must be safe to repeat until saved. No policy internals are restored.
+    fn checkpoint_id(&self) -> Option<&str> {
+        None
+    }
+
     fn select<'a>(&'a self, context: SpeakerSelectionContext<'a>) -> SpeakerSelectionFuture<'a>;
 }
 
@@ -41,6 +47,10 @@ pub trait SpeakerSelectionPolicy: Send + Sync {
 pub struct RoundRobinSpeakerPolicy;
 
 impl SpeakerSelectionPolicy for RoundRobinSpeakerPolicy {
+    fn checkpoint_id(&self) -> Option<&str> {
+        Some("agentscope/round-robin/v1")
+    }
+
     fn select<'a>(&'a self, ctx: SpeakerSelectionContext<'a>) -> SpeakerSelectionFuture<'a> {
         Box::pin(async move {
             let index = ctx
@@ -58,6 +68,7 @@ impl SpeakerSelectionPolicy for RoundRobinSpeakerPolicy {
 #[derive(Clone)]
 pub struct ModelSpeakerPolicy {
     model: Arc<dyn ChatModel>,
+    checkpoint_id: String,
 }
 
 impl ModelSpeakerPolicy {
@@ -68,7 +79,11 @@ impl ModelSpeakerPolicy {
 
     #[must_use]
     pub fn from_shared(model: Arc<dyn ChatModel>) -> Self {
-        Self { model }
+        let checkpoint_id = format!("agentscope/model-speaker/v1/{}", model.name());
+        Self {
+            model,
+            checkpoint_id,
+        }
     }
 
     fn request(ctx: &SpeakerSelectionContext<'_>) -> ChatRequest {
@@ -141,6 +156,10 @@ impl ModelSpeakerPolicy {
 }
 
 impl SpeakerSelectionPolicy for ModelSpeakerPolicy {
+    fn checkpoint_id(&self) -> Option<&str> {
+        Some(&self.checkpoint_id)
+    }
+
     fn select<'a>(&'a self, ctx: SpeakerSelectionContext<'a>) -> SpeakerSelectionFuture<'a> {
         Box::pin(async move {
             if !self

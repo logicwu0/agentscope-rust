@@ -1,3 +1,5 @@
+mod checkpoint;
+
 use crate::*;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
